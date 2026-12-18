@@ -58,6 +58,58 @@ pub struct View {
     pub issues: Vec<Issue>,
     pub rows: Vec<Row>,
     pub battery_health: Option<f64>,
+    pub battery: Option<BatteryView>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BatteryView {
+    /// Full charge as a share of what it held when new.
+    pub health: f64,
+    /// `−3 since Jul`
+    pub change: Option<String>,
+    /// Health readings `(time, percent)`, oldest first (the last one is now).
+    pub points: Vec<(i64, f64)>,
+    /// Month of the first reading, for the chart's left edge.
+    pub from: String,
+    /// `A full charge lasts about 1 h 35 min (2 h 40 min when new)`
+    pub runtime: Option<String>,
+}
+
+fn month(ts: i64) -> String {
+    time::local_short(ts).split(' ').nth(2).unwrap_or("").to_owned()
+}
+
+fn battery_view(h: &History, now: i64) -> Option<BatteryView> {
+    let health = h.battery_health.or_else(|| h.capacity.last().map(|p| p.1))?;
+    let mut pts: Vec<(i64, f64)> = h.capacity.clone();
+    pts.push((now, health));
+    let first = pts.first().copied()?;
+    let change = (pts.len() >= 3).then(|| {
+        let diff = health - first.1;
+        if diff.abs() < 0.5 {
+            format!("steady since {}", month(first.0))
+        } else if diff < 0.0 {
+            format!("−{:.0} since {}", -diff, month(first.0))
+        } else {
+            format!("+{:.0} since {}", diff, month(first.0))
+        }
+    });
+    let runtime = match (h.runtime_now, h.runtime_new) {
+        (Some(n), Some(d)) => Some(format!(
+            "A full charge lasts about {} ({} when new).",
+            time::human_duration(n),
+            time::human_duration(d)
+        )),
+        (Some(n), None) => Some(format!("A full charge lasts about {}.", time::human_duration(n))),
+        _ => None,
+    };
+    Some(BatteryView {
+        health,
+        change,
+        points: pts.clone(),
+        from: month(first.0),
+        runtime,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -267,7 +319,7 @@ pub fn build_with(h: &History, now: i64, usb_wake_armed: bool, guards: &[(i64, i
         })
         .collect();
 
-    View { last, issues, rows, battery_health: h.battery_health }
+    View { last, issues, rows, battery_health: h.battery_health, battery: battery_view(h, now) }
 }
 
 impl View {
@@ -330,6 +382,7 @@ mod tests {
             ],
             crashes: vec![Crash { at: now - 5 * 86_400, bugcheck: 0 }],
             battery_health: Some(60.0),
+            ..Default::default()
         };
         let v = build(&h, now, true);
         let titles: Vec<&str> = v.issues.iter().map(|i| i.title.as_str()).collect();

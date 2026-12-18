@@ -38,8 +38,15 @@ Recent sleeps
   Thu 17 Dec   21:15 → 21:17         2 min   100 → 98%
   Wed 16 Dec   18:50 → 20:00    1 h 10 min  plugged in
 ---------------------------------------------------------
-Battery health 60%                  Why won't it sleep?
+Battery
+60% of its original capacity                 −4 since Jul
+  (a small line chart, Jul → now)
+A full charge lasts about 1 h 35 min (2 h 40 min when new).
+---------------------------------------------------------
+                                    Why won't it sleep?
 ```
+
+The Battery section shows how much charge the battery still holds compared with when it was new, a small chart of the weekly readings Windows keeps (obvious gauge misreadings are left out), and how long a full charge lasts now.
 
 It follows the Windows light or dark theme. After a sleep that went wrong (fast battery drain, or woken by a device), a short Windows notification says so.
 

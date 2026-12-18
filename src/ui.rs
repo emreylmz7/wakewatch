@@ -16,6 +16,11 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Graphics::GdiPlus::{
+    GdipCreateFromHDC, GdipCreatePen1, GdipDeleteGraphics, GdipDeletePen, GdipDrawLines,
+    GdipSetPenEndCap, GdipSetPenLineJoin, GdipSetPenStartCap, GdipSetSmoothingMode, GdiplusStartup,
+    GdiplusStartupInput, LineCapRound, LineJoinRound, PointF, SmoothingModeAntiAlias, UnitPixel,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
@@ -517,6 +522,59 @@ fn dot(c: &mut Canvas, x: i32, y_mid: i32, color: COLORREF) {
     }
 }
 
+/// A thin, smooth line through `points`, scaled to fit the box.
+fn chart(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, points: &[(i64, f64)]) {
+    if !c.draw || points.len() < 2 {
+        return;
+    }
+    // Placed by date: Windows records weekly, sometimes daily.
+    let lo = points.iter().map(|p| p.1).fold(f64::MAX, f64::min) - 1.0;
+    let hi = points.iter().map(|p| p.1).fold(f64::MIN, f64::max) + 1.0;
+    let (t0, t1) = (points[0].0, points[points.len() - 1].0);
+    let span = (t1 - t0).max(1) as f32;
+    let stroke = 1.6 * c.scale;
+    let inset = stroke;
+    let pts: Vec<PointF> = points
+        .iter()
+        .map(|&(t, v)| PointF {
+            X: x as f32 + inset + (w as f32 - 2.0 * inset) * (t - t0) as f32 / span,
+            Y: y as f32 + inset + (h as f32 - 2.0 * inset) * ((hi - v) / (hi - lo)) as f32,
+        })
+        .collect();
+    let col = c.pal.accent;
+    let argb = 0xFF00_0000 | ((col & 0xFF) << 16) | (col & 0xFF00) | ((col >> 16) & 0xFF);
+    unsafe {
+        gdiplus_start();
+        let mut g = std::ptr::null_mut();
+        if GdipCreateFromHDC(c.hdc, &mut g) != 0 {
+            return;
+        }
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        let mut pen = std::ptr::null_mut();
+        GdipCreatePen1(argb, stroke, UnitPixel, &mut pen);
+        GdipSetPenLineJoin(pen, LineJoinRound);
+        GdipSetPenStartCap(pen, LineCapRound);
+        GdipSetPenEndCap(pen, LineCapRound);
+        GdipDrawLines(g, pen, pts.as_ptr(), pts.len() as i32);
+        GdipDeletePen(pen);
+        GdipDeleteGraphics(g);
+    }
+}
+
+fn gdiplus_start() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| unsafe {
+        let input = GdiplusStartupInput {
+            GdiplusVersion: 1,
+            DebugEventCallback: 0,
+            SuppressBackgroundThread: 0,
+            SuppressExternalCodecs: 0,
+        };
+        let mut token = 0usize;
+        GdiplusStartup(&mut token, &input, std::ptr::null_mut());
+    });
+}
+
 fn mid(r: &RECT) -> i32 {
     (r.top + r.bottom) / 2
 }
@@ -605,17 +663,36 @@ fn layout(c: &mut Canvas, v: Option<&View>) -> i32 {
         y += c.px(7.0);
     }
 
+    // Battery
+    if let Some(b) = &v.battery {
+        c.line(0, w, y);
+        y += c.px(12.0);
+        y = c.text(pad, y, inner, "Battery", Font::Head, pal.muted, Align::Left, false).bottom + c.px(2.0);
+        let r = c.text(pad, y, inner, &format!("{:.0}% of its original capacity", b.health), Font::Body, pal.text, Align::Left, false);
+        if let Some(ch) = &b.change {
+            c.text(pad, y + c.px(1.0), inner, ch, Font::Small, pal.muted, Align::Right, false);
+        }
+        y = r.bottom + c.px(8.0);
+        if b.points.len() >= 3 {
+            let ch = c.px(34.0);
+            chart(c, pad, y, inner, ch, &b.points);
+            y += ch + c.px(3.0);
+            let r = c.text(pad, y, inner, &b.from, Font::Small, pal.faint, Align::Left, false);
+            c.text(pad, y, inner, "now", Font::Small, pal.faint, Align::Right, false);
+            y = r.bottom + c.px(4.0);
+        }
+        if let Some(rt) = &b.runtime {
+            y = c.text(pad, y, inner, rt, Font::Small, pal.muted, Align::Left, true).bottom;
+        }
+        y += c.px(12.0);
+    }
+
     // Footer
     c.line(0, w, y);
     y += c.px(11.0);
-    let health = match v.battery_health {
-        Some(hl) => format!("Battery health {hl:.0}%"),
-        None => String::new(),
-    };
-    let r = c.text(pad, y, inner, &health, Font::Small, pal.muted, Align::Left, false);
     let l = c.text(pad, y, inner, Action::WhyAwake.label(), Font::Small, pal.accent, Align::Right, false);
     c.link(l, Action::WhyAwake);
-    r.bottom.max(l.bottom) + c.px(12.0)
+    l.bottom + c.px(12.0)
 }
 
 fn measure(scale: f32, light: bool, v: Option<&View>) -> (i32, i32) {

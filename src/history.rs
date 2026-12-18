@@ -120,6 +120,12 @@ pub struct History {
     pub crashes: Vec<Crash>,
     /// Battery health: full charge as a share of the design capacity.
     pub battery_health: Option<f64>,
+    /// Weekly health readings from Windows, `(time, percent)`, with the
+    /// gauge's obvious misreadings left out.
+    pub capacity: Vec<(i64, f64)>,
+    /// How long a full charge lasts now, and lasted when new (Windows' estimate).
+    pub runtime_now: Option<i64>,
+    pub runtime_new: Option<i64>,
 }
 
 // ---------------------------------------------------------------- reading
@@ -211,8 +217,61 @@ fn tag(xml: &str, name: &str) -> Option<f64> {
     rest[..rest.find('<')?].trim().parse().ok()
 }
 
-/// `(usage entries, battery health)` from `powercfg /batteryreport /xml`.
-fn battery_report() -> (Vec<UsageEntry>, Option<f64>) {
+/// `PT2H40M4S`, `P1DT13H22M15S` -> seconds.
+pub fn iso_duration(s: &str) -> Option<i64> {
+    let s = s.strip_prefix('P')?;
+    let (days, rest) = match s.split_once('T') {
+        Some((d, t)) => (d, t),
+        None => (s, ""),
+    };
+    let mut total = 0f64;
+    let mut num = String::new();
+    for (part, units) in [(days, &[('D', 86_400.0)][..]), (rest, &[('H', 3600.0), ('M', 60.0), ('S', 1.0)][..])] {
+        for c in part.chars() {
+            if c.is_ascii_digit() || c == '.' {
+                num.push(c);
+            } else {
+                let mult = units.iter().find(|(u, _)| *u == c)?.1;
+                total += num.parse::<f64>().ok()? * mult;
+                num.clear();
+            }
+        }
+    }
+    Some(total as i64)
+}
+
+/// Drop readings far below the typical one: the battery gauge sometimes
+/// reports half its capacity for a week, then recovers.
+pub fn clean_capacity(points: Vec<(i64, f64)>) -> Vec<(i64, f64)> {
+    let mut sorted: Vec<f64> = points.iter().map(|p| p.1).collect();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let Some(median) = sorted.get(sorted.len() / 2).copied() else { return points };
+    points.into_iter().filter(|p| p.1 >= median * 0.9 && p.1 <= median * 1.1).collect()
+}
+
+struct Report {
+    usage: Vec<UsageEntry>,
+    health: Option<f64>,
+    capacity: Vec<(i64, f64)>,
+    runtime_now: Option<i64>,
+    runtime_new: Option<i64>,
+}
+
+fn section<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    let close = format!("</{name}>");
+    let i = xml.find(&open)? + open.len();
+    Some(&xml[i..i + xml[i..].find(&close)?])
+}
+
+fn text_tag(xml: &str, name: &str) -> Option<String> {
+    let open = format!("<{name}>");
+    let i = xml.find(&open)? + open.len();
+    Some(xml[i..i + xml[i..].find('<')?].trim().to_owned())
+}
+
+/// What `powercfg /batteryreport /xml` knows.
+fn battery_report() -> Report {
     let path = std::env::temp_dir().join(format!("wakewatch-battery-{}.xml", std::process::id()));
     let path_s = path.display().to_string();
     run("powercfg", &["/batteryreport", "/xml", "/output", &path_s]);
@@ -223,6 +282,22 @@ fn battery_report() -> (Vec<UsageEntry>, Option<f64>) {
         (Some(design), Some(full)) if design > 0.0 => Some(full / design * 100.0),
         _ => None,
     };
+    let capacity = clean_capacity(
+        xml.split("<HistoryEntry")
+            .skip(1)
+            .filter_map(|chunk| {
+                let design: f64 = attr(chunk, "DesignCapacity")?.parse().ok()?;
+                let full: f64 = attr(chunk, "FullChargeCapacity")?.parse().ok()?;
+                let ts = time::parse_utc_iso(&attr(chunk, "EndDate")?)?;
+                (design > 0.0 && full > 0.0).then(|| (ts, full / design * 100.0))
+            })
+            .collect(),
+    );
+    let runtimes = section(&xml, "RuntimeEstimates").unwrap_or("");
+    let runtime = |name: &str| {
+        section(runtimes, name).and_then(|s| text_tag(s, "ActiveRuntime")).and_then(|d| iso_duration(&d)).filter(|&s| s > 0)
+    };
+    let (runtime_now, runtime_new) = (runtime("FullChargeCapacity"), runtime("DesignCapacity"));
     let entries = xml
         .split("<UsageEntry")
         .skip(1)
@@ -236,7 +311,7 @@ fn battery_report() -> (Vec<UsageEntry>, Option<f64>) {
             })
         })
         .collect();
-    (entries, health)
+    Report { usage: entries, health, capacity, runtime_now, runtime_new }
 }
 
 fn battery_for(entries: &[UsageEntry], start: i64, end: i64) -> Option<Battery> {
@@ -269,7 +344,9 @@ pub fn load(max_events: u32) -> History {
         "*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=41)]]",
         50,
     );
-    let (usage, battery_health) = battery_report();
+    let report = battery_report();
+    let usage = report.usage;
+    let battery_health = report.health;
 
     let sleep_reasons: Vec<(i64, i64)> = entries
         .iter()
@@ -311,7 +388,14 @@ pub fn load(max_events: u32) -> History {
         .collect();
     crashes.sort_by_key(|c| c.at);
 
-    History { sessions, crashes, battery_health }
+    History {
+        sessions,
+        crashes,
+        battery_health,
+        capacity: report.capacity,
+        runtime_now: report.runtime_now,
+        runtime_new: report.runtime_new,
+    }
 }
 
 /// The last `n` sleeps as plain text, newest last (used by `wakewatch nights`
@@ -416,6 +500,16 @@ mod tests {
             <Data Name='WakeTimerOwner'></Data></EventData></Event>";
         assert_eq!(data_time(xml, "SleepTime"), time::parse_utc_iso("2026-11-28T16:36:35Z"));
         assert_eq!(wake_of(xml), Wake::Device("Intel(R) USB 3.20 eXtensible Host Controller".into()));
+    }
+
+    #[test]
+    fn durations_and_capacity() {
+        assert_eq!(iso_duration("PT2H40M4S"), Some(9604));
+        assert_eq!(iso_duration("P1DT13H22M15S"), Some(86_400 + 13 * 3600 + 22 * 60 + 15));
+        assert_eq!(iso_duration("PT0S"), Some(0));
+        let pts = vec![(1, 64.0), (2, 63.0), (3, 33.0), (4, 43.0), (5, 62.0), (6, 61.0)];
+        let clean: Vec<f64> = clean_capacity(pts).into_iter().map(|p| p.1).collect();
+        assert_eq!(clean, [64.0, 63.0, 62.0, 61.0]);
     }
 
     #[test]
