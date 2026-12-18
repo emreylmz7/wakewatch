@@ -1,6 +1,6 @@
 # Wakewatch
 
-**How did your laptop sleep?** A small moon next to the clock answers the three questions Windows leaves you to dig out of Event Viewer:
+**How did your laptop sleep?** A small violet icon next to the clock answers the three questions Windows leaves you to dig out of Event Viewer:
 
 - *Why was the battery dead and the bag hot?* Battery lost per hour for every sleep, and a warning when it drained like an awake PC.
 - *Who woke it up at night?* The mouse, a USB device, the network card or a program's wake timer, with a one-click "Turn off".
@@ -14,7 +14,7 @@ About 2 MB of RAM and two ~500 KB programs. No admin rights to run, no installer
 
 ## The window
 
-Click the moon next to the clock (on Windows 11 it may start in the hidden icons area under `^`; drag it onto the taskbar to keep it in sight). The dot on the moon lights up when there is something new to look at.
+Click the violet icon next to the clock (on Windows 11 it may start in the hidden icons area under `^`; drag it onto the taskbar to keep it in sight). An amber dot on the icon lights up when there is something new to look at.
 
 ```
 Wakewatch                                   last 28 days

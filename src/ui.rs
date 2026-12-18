@@ -1,4 +1,4 @@
-//! The moon next to the clock and the small window it opens.
+//! The icon next to the clock and the small window it opens.
 //!
 //! Everything here runs on the recorder's window thread. Reading the sleep
 //! history takes a second or two, so that happens on a helper thread, which
@@ -121,21 +121,18 @@ fn save_marks(seen: i64, notified: Option<i64>) {
 
 macro_rules! png {
     ($v:literal, $s:literal) => {
-        ($v, $s, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/moon-", $v, "-", $s, ".png")) as &[u8])
+        ($v, $s, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/", $v, "-", $s, ".png")) as &[u8])
     };
 }
 
-static ICONS: [(&str, i32, &[u8]); 24] = [
-    png!("light", 16), png!("light", 20), png!("light", 24), png!("light", 32), png!("light", 40), png!("light", 48),
-    png!("light-dot", 16), png!("light-dot", 20), png!("light-dot", 24), png!("light-dot", 32), png!("light-dot", 40), png!("light-dot", 48),
-    png!("dark", 16), png!("dark", 20), png!("dark", 24), png!("dark", 32), png!("dark", 40), png!("dark", 48),
-    png!("dark-dot", 16), png!("dark-dot", 20), png!("dark-dot", 24), png!("dark-dot", 32), png!("dark-dot", 40), png!("dark-dot", 48),
+static ICONS: [(&str, i32, &[u8]); 12] = [
+    png!("icon", 16), png!("icon", 20), png!("icon", 24), png!("icon", 32), png!("icon", 40), png!("icon", 48),
+    png!("icon-dot", 16), png!("icon-dot", 20), png!("icon-dot", 24), png!("icon-dot", 32), png!("icon-dot", 40), png!("icon-dot", 48),
 ];
 
-fn make_icon(owner: HWND, light_taskbar: bool, dot: bool) -> HICON {
-    // A white moon on a dark taskbar, a dark one on a light taskbar.
-    let ink = if light_taskbar { "dark" } else { "light" };
-    let variant = if dot { format!("{ink}-dot") } else { ink.to_owned() };
+fn make_icon(owner: HWND, _light_taskbar: bool, dot: bool) -> HICON {
+    // The violet tile has its own colour: the same icon on light and dark taskbars.
+    let variant = if dot { "icon-dot" } else { "icon" };
     let want = unsafe { GetSystemMetricsForDpiSafe(SM_CXSMICON, GetDpiForWindow(owner)) };
     let (_, size, bytes) = ICONS
         .iter()
@@ -1446,7 +1443,7 @@ pub fn handle(owner: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
             Some(0)
         }
         WM_SETTINGCHANGE => {
-            // Light/dark theme switched: redraw the moon in the right colour.
+            // Light/dark theme switched: redraw the icon and the window.
             update_icon(false);
             None
         }
