@@ -126,6 +126,8 @@ pub struct History {
     /// How long a full charge lasts now, and lasted when new (Windows' estimate).
     pub runtime_now: Option<i64>,
     pub runtime_new: Option<i64>,
+    /// Share of the recent plugged-in time the battery sat at (nearly) 100%.
+    pub plugged_full: Option<f64>,
 }
 
 // ---------------------------------------------------------------- reading
@@ -240,6 +242,23 @@ pub fn iso_duration(s: &str) -> Option<i64> {
     Some(total as i64)
 }
 
+/// Share of plugged-in time spent at 97% or more, from `(time, on battery,
+/// charge %)` readings in order; `None` with under 3 h plugged in.
+pub fn plugged_full(readings: &[(i64, bool, f64)]) -> Option<f64> {
+    let (mut plugged, mut full) = (0i64, 0i64);
+    for w in readings.windows(2) {
+        let (t, on_battery, pct) = w[0];
+        let dt = (w[1].0 - t).clamp(0, 6 * 3600);
+        if !on_battery {
+            plugged += dt;
+            if pct >= 97.0 {
+                full += dt;
+            }
+        }
+    }
+    (plugged >= 3 * 3600).then(|| full as f64 / plugged as f64)
+}
+
 /// Drop readings far below the typical one: the battery gauge sometimes
 /// reports half its capacity for a week, then recovers.
 pub fn clean_capacity(points: Vec<(i64, f64)>) -> Vec<(i64, f64)> {
@@ -346,6 +365,12 @@ pub fn load(max_events: u32) -> History {
     );
     let report = battery_report();
     let usage = report.usage;
+    let readings: Vec<(i64, bool, f64)> = usage
+        .iter()
+        .filter(|e| e.full > 0.0)
+        .map(|e| (e.ts, e.on_battery, e.charge / e.full * 100.0))
+        .collect();
+    let plugged_full = plugged_full(&readings);
     let battery_health = report.health;
 
     let sleep_reasons: Vec<(i64, i64)> = entries
@@ -395,6 +420,7 @@ pub fn load(max_events: u32) -> History {
         capacity: report.capacity,
         runtime_now: report.runtime_now,
         runtime_new: report.runtime_new,
+        plugged_full,
     }
 }
 
@@ -500,6 +526,15 @@ mod tests {
             <Data Name='WakeTimerOwner'></Data></EventData></Event>";
         assert_eq!(data_time(xml, "SleepTime"), time::parse_utc_iso("2026-11-28T16:36:35Z"));
         assert_eq!(wake_of(xml), Wake::Device("Intel(R) USB 3.20 eXtensible Host Controller".into()));
+    }
+
+    #[test]
+    fn time_at_full() {
+        let h = 3600;
+        // 2 h plugged at 100%, 2 h plugged at 60%, 2 h on battery.
+        let r = [(0, false, 100.0), (2 * h, false, 60.0), (4 * h, true, 90.0), (6 * h, false, 50.0)];
+        assert_eq!(plugged_full(&r), Some(0.5));
+        assert_eq!(plugged_full(&r[..2]), None);
     }
 
     #[test]

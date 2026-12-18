@@ -283,7 +283,10 @@ fn sleep_warning(s: &history::Session) -> Option<(String, String)> {
 fn on_data() {
     let Some((h, armed)) = LOADED.lock().ok().and_then(|mut s| s.take()) else { return };
     let now = time::unix_now();
-    let v = view::build_with(&h, now, armed, &view::lid_guard_events());
+    let mut v = view::build_with(&h, now, armed, &view::lid_guard_events());
+    if let Some(b) = v.battery.as_mut() {
+        b.charge = view::charge_note(crate::charge::state(), h.plugged_full);
+    }
     let newest = h.sessions.last().map(|s| s.end);
     let (seen, notified) = load_marks();
     // Announce the newest problem sleep we have not announced yet. On the
@@ -343,6 +346,20 @@ fn run_action(action: Action) {
                 balloon("USB wake-ups turned off", &body, Click::OpenPopup);
                 refresh();
             }
+        }
+        Action::StopAt80 | Action::ChargeFull => {
+            let limit = (action == Action::StopAt80).then_some(crate::charge::LIMIT);
+            match crate::charge::set(owner, limit) {
+                Ok(_) if limit.is_some() => balloon(
+                    "Charging stops at 80%",
+                    "While plugged in, the battery now stops at 80%, which slows wear. Before a long trip, choose Charge to 100%.",
+                    Click::OpenPopup,
+                ),
+                Ok(_) => balloon("Charging to 100%", "The battery charges fully again.", Click::OpenPopup),
+                Err(None) => return,
+                Err(Some(e)) => balloon("Couldn't change the charge limit", &e, Click::OpenPopup),
+            }
+            refresh();
         }
         Action::WhyAwake => {
             // A clone keeps the state free while the UAC prompt is open.
@@ -684,6 +701,16 @@ fn layout(c: &mut Canvas, v: Option<&View>) -> i32 {
         if let Some(rt) = &b.runtime {
             y = c.text(pad, y, inner, rt, Font::Small, pal.muted, Align::Left, true).bottom;
         }
+        if let Some(n) = &b.charge {
+            y += c.px(8.0);
+            y = c.text(pad, y, inner, &n.text, Font::Small, pal.text, Align::Left, true).bottom;
+            if let Some(a) = n.action {
+                y += c.px(2.0);
+                let l = c.text(pad, y, inner, a.label(), Font::Small, pal.accent, Align::Left, false);
+                c.link(l, a);
+                y = l.bottom;
+            }
+        }
         y += c.px(12.0);
     }
 
@@ -938,6 +965,8 @@ fn show_menu(owner: HWND, x: i32, y: i32) {
     const FOLDER: usize = 3;
     const QUIT: usize = 4;
     const LID_GUARD: usize = 5;
+    const CHARGE: usize = 6;
+    let charge = crate::charge::state();
     let cmd = unsafe {
         let m = CreatePopupMenu();
         for (id, text) in [(OPEN, "Open Wakewatch"), (HISTORY, "Full sleep history"), (FOLDER, "Open data folder")] {
@@ -948,6 +977,11 @@ fn show_menu(owner: HWND, x: i32, y: i32) {
         let t = wide("Hibernate if awake with the lid closed");
         let check = if crate::lidguard::enabled() { MF_CHECKED } else { MF_UNCHECKED };
         AppendMenuW(m, MF_STRING | check, LID_GUARD, t.as_ptr());
+        if charge != crate::charge::State::Unsupported {
+            let t = wide("Stop charging at 80%");
+            let check = if matches!(charge, crate::charge::State::Limited(_)) { MF_CHECKED } else { MF_UNCHECKED };
+            AppendMenuW(m, MF_STRING | check, CHARGE, t.as_ptr());
+        }
         AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
         let t = wide("Quit Wakewatch");
         AppendMenuW(m, MF_STRING, QUIT, t.as_ptr());
@@ -962,6 +996,11 @@ fn show_menu(owner: HWND, x: i32, y: i32) {
         HISTORY => open_details(),
         FOLDER => winutil::open(&paths::data_dir().display().to_string()),
         LID_GUARD => crate::lidguard::set_enabled(!crate::lidguard::enabled()),
+        CHARGE => run_action(if matches!(charge, crate::charge::State::Limited(_)) {
+            Action::ChargeFull
+        } else {
+            Action::StopAt80
+        }),
         QUIT => unsafe {
             PostMessageW(owner, WM_CLOSE, 0, 0);
         },

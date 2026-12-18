@@ -59,7 +59,11 @@ fn preview(path: &str, theme: Option<&str>, scale: Option<f32>) {
     use wakewatch::{fixes, history, time, ui, view, winutil};
     let h = history::load(400);
     let armed = !fixes::input_devices_armed().is_empty();
-    let v = view::build(&h, time::unix_now(), armed);
+    let mut v = view::build(&h, time::unix_now(), armed);
+    if let Some(b) = v.battery.as_mut() {
+        b.charge = view::charge_note(wakewatch::charge::state(), h.plugged_full);
+    }
+    println!("plugged in at 100%: {:?}, charge limit: {:?}", h.plugged_full, wakewatch::charge::state());
     let light = match theme {
         Some("light") => true,
         Some("dark") => false,

@@ -82,21 +82,13 @@ static STATE: Mutex<State> = Mutex::new(State {
     known: false,
 });
 
-fn settings_file() -> std::path::PathBuf {
-    paths::data_dir().join("settings.txt")
-}
-
 /// On unless the user turned it off from the tray menu.
 pub fn enabled() -> bool {
-    !std::fs::read_to_string(settings_file())
-        .unwrap_or_default()
-        .lines()
-        .any(|l| l.trim() == "lid_guard=off")
+    paths::setting("lid_guard").as_deref() != Some("off")
 }
 
 pub fn set_enabled(on: bool) {
-    let _ = std::fs::create_dir_all(paths::data_dir());
-    let _ = std::fs::write(settings_file(), if on { "lid_guard=on\n" } else { "lid_guard=off\n" });
+    paths::set_setting("lid_guard", if on { "on" } else { "off" });
     journal::write("note", &[("note", journal::q(if on { "lid guard turned on" } else { "lid guard turned off" }))]);
 }
 

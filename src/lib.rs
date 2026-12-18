@@ -6,6 +6,7 @@
 //! survives a hard crash. When Windows starts again and the journal does not
 //! end with a clean shutdown, Wakewatch writes a crash report.
 
+pub mod charge;
 pub mod daemon;
 pub mod fixes;
 pub mod history;

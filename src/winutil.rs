@@ -4,7 +4,7 @@ use std::os::windows::process::CommandExt;
 use std::process::Command;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND};
 use windows_sys::Win32::Globalization::MultiByteToWideChar;
-use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW};
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows_sys::Win32::UI::Shell::{
     SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW,
@@ -78,6 +78,21 @@ pub fn run_elevated(owner: HWND, program: &str, args: &str) -> Option<u32> {
         CloseHandle(info.hProcess);
         Some(code)
     }
+}
+
+/// A string value under HKEY_LOCAL_MACHINE.
+pub fn reg_string_lm(key: &str, value: &str) -> Option<String> {
+    let (k, v) = (wide(key), wide(value));
+    let mut buf = [0u16; 256];
+    let mut size = (buf.len() * 2) as u32;
+    let err = unsafe {
+        RegGetValueW(HKEY_LOCAL_MACHINE, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size)
+    };
+    if err != 0 {
+        return None;
+    }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n]))
 }
 
 /// `true` when Windows uses the light theme for the taskbar and flyouts.

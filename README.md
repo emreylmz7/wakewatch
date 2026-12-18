@@ -48,6 +48,12 @@ A full charge lasts about 1 h 35 min (2 h 40 min when new).
 
 The Battery section shows how much charge the battery still holds compared with when it was new, a small chart of the weekly readings Windows keeps (obvious gauge misreadings are left out), and how long a full charge lasts now.
 
+## Charge limit (MSI laptops)
+
+A battery that sits at 100% while plugged in wears faster. When it has been at 100% for a good part of the plugged-in time lately, the Battery section says so. On MSI laptops it offers **Stop at 80%** (also in the tray menu as *Stop charging at 80%*): Wakewatch sets the same firmware limit MSI Center does, through `MSI_ACPI.Get_Data` / `Set_Data`, after a UAC prompt, and reads the value back to make sure it took. **Charge to 100%** undoes it, for example before a long trip.
+
+It only does this on boards the Linux [msi-ec](https://github.com/BeardOverflow/msi-ec) driver lists with a known charge-limit address, and only if the current value looks like a charge limit. On other laptops it points to the maker's own app instead.
+
 It follows the Windows light or dark theme. After a sleep that went wrong (fast battery drain, or woken by a device), a short Windows notification says so.
 
 ## Lid guard

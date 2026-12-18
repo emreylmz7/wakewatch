@@ -21,6 +21,10 @@ pub enum Action {
     TurnOffUsbWake,
     /// What keeps the PC awake and what may wake it (asks for admin).
     WhyAwake,
+    /// Stop charging at 80% (MSI, asks for admin).
+    StopAt80,
+    /// Charge to 100% again (asks for admin).
+    ChargeFull,
 }
 
 impl Action {
@@ -29,6 +33,8 @@ impl Action {
             Action::Details => "Details",
             Action::TurnOffUsbWake => "Turn off",
             Action::WhyAwake => "Why won't it sleep?",
+            Action::StopAt80 => "Stop at 80%",
+            Action::ChargeFull => "Charge to 100%",
         }
     }
 }
@@ -73,6 +79,43 @@ pub struct BatteryView {
     pub from: String,
     /// `A full charge lasts about 1 h 35 min (2 h 40 min when new)`
     pub runtime: Option<String>,
+    /// About keeping it at 100% while plugged in, and what to do.
+    pub charge: Option<ChargeNote>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChargeNote {
+    pub text: String,
+    pub action: Option<Action>,
+}
+
+/// What to say about charging, given what Wakewatch has set and how much of
+/// the plugged-in time lately the battery sat at 100%.
+pub fn charge_note(state: crate::charge::State, plugged_full: Option<f64>) -> Option<ChargeNote> {
+    use crate::charge::State;
+    if let State::Limited(p) = state {
+        return Some(ChargeNote {
+            text: format!("Charging stops at {p}% while plugged in, to slow wear."),
+            action: Some(Action::ChargeFull),
+        });
+    }
+    let share = plugged_full.filter(|&s| s >= 0.3)?;
+    let how = if share >= 0.75 {
+        "most of the time"
+    } else if share >= 0.55 {
+        "more than half the time"
+    } else if share >= 0.45 {
+        "about half the time"
+    } else if share >= 0.38 {
+        "almost half the time"
+    } else {
+        "a third of the time"
+    };
+    let (advice, action) = match state {
+        State::Unsupported => ("Your laptop maker's app may let you stop charging at 80%.", None),
+        _ => ("Stopping at 80% slows wear.", Some(Action::StopAt80)),
+    };
+    Some(ChargeNote { text: format!("Plugged in, it sat at 100% {how} lately. {advice}"), action })
 }
 
 fn month(ts: i64) -> String {
@@ -109,6 +152,7 @@ fn battery_view(h: &History, now: i64) -> Option<BatteryView> {
         points: pts.clone(),
         from: month(first.0),
         runtime,
+        charge: None,
     })
 }
 
@@ -403,6 +447,20 @@ mod tests {
         assert_eq!(v.issues.len(), 1);
         assert_eq!(v.issues[0].title, "Awake with the lid closed");
         assert!(v.issues[0].body.contains("6 min"));
+    }
+
+    #[test]
+    fn charge_notes() {
+        use crate::charge::State;
+        assert_eq!(charge_note(State::Full, Some(0.1)), None);
+        assert_eq!(charge_note(State::Full, None), None);
+        let n = charge_note(State::Full, Some(0.52)).unwrap();
+        assert!(n.text.contains("about half the time"));
+        assert_eq!(n.action, Some(Action::StopAt80));
+        assert_eq!(charge_note(State::Unsupported, Some(0.9)).unwrap().action, None);
+        let n = charge_note(State::Limited(80), Some(0.9)).unwrap();
+        assert!(n.text.starts_with("Charging stops at 80%"));
+        assert_eq!(n.action, Some(Action::ChargeFull));
     }
 
     #[test]
