@@ -4,6 +4,7 @@
 //! value is read back afterwards to make sure it took.
 
 use crate::{journal, paths, winutil};
+use std::os::windows::process::CommandExt;
 use windows_sys::Win32::Foundation::HWND;
 
 /// The limit Wakewatch offers.
@@ -119,19 +120,44 @@ try {{
     )
 }
 
-/// Stop at `limit`%, or charge fully with `None`. `Ok` carries the limit now
-/// set (100 for none); `Err(None)` means the UAC prompt was declined.
+fn encoded_args(addr: u8, value: u8, out: &std::path::Path) -> String {
+    let code = script(addr, value, &out.display().to_string().replace('\'', "''"));
+    let utf16: Vec<u8> = code.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    format!("-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}", base64(&utf16))
+}
+
+/// Run the script here, already elevated (the helper's job). Returns its exit code.
+pub fn apply_elevated(limit: Option<u8>, out: &std::path::Path) -> i32 {
+    let Some(addr) = address() else { return 5 };
+    let _ = std::fs::remove_file(out);
+    let args = encoded_args(addr, 0x80 | limit.unwrap_or(100), out);
+    let ps = format!(r"{}\System32\WindowsPowerShell\v1.0\powershell.exe", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()));
+    std::process::Command::new(ps)
+        .raw_arg(&args)
+        .creation_flags(0x0800_0000)
+        .status()
+        .ok()
+        .and_then(|s| s.code())
+        .unwrap_or(1)
+}
+
+/// Stop at `limit`%, or charge fully with `None`: through the helper when it
+/// is set up, else behind a UAC prompt. `Ok` carries the limit now set (100
+/// for none); `Err(None)` means the UAC prompt was declined.
 pub fn set(owner: HWND, limit: Option<u8>) -> Result<u8, Option<String>> {
     let addr = address().ok_or_else(|| Some("This laptop is not supported.".to_owned()))?;
     let pct = limit.unwrap_or(100);
-    let value = 0x80 | pct;
-    let out = paths::data_dir().join("charge-limit.txt");
-    let _ = std::fs::create_dir_all(paths::data_dir());
-    let _ = std::fs::remove_file(&out);
-    let code = script(addr, value, &out.display().to_string().replace('\'', "''"));
-    let utf16: Vec<u8> = code.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-    let args = format!("-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}", base64(&utf16));
-    let exit = winutil::run_elevated(owner, "powershell.exe", &args).ok_or(None)?;
+    let job = if limit.is_some() { "charge-80" } else { "charge-full" };
+    let (exit, out) = match crate::helper::run(job) {
+        Some(code) => (code as u32, crate::helper::out_dir().join("charge.txt")),
+        None => {
+            let out = paths::data_dir().join("charge-limit.txt");
+            let _ = std::fs::create_dir_all(paths::data_dir());
+            let _ = std::fs::remove_file(&out);
+            let exit = winutil::run_elevated(owner, "powershell.exe", &encoded_args(addr, 0x80 | pct, &out)).ok_or(None)?;
+            (exit, out)
+        }
+    };
     let text = std::fs::read_to_string(&out).unwrap_or_default();
     let field = |k: &str| text.lines().find_map(|l| l.trim().strip_prefix(k)).map(str::to_owned);
     journal::write(

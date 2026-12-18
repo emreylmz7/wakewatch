@@ -6,7 +6,8 @@
 use crate::{journal, paths, time, winutil};
 use std::collections::HashMap;
 use std::fmt::Write;
-use std::path::PathBuf;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, QueryDosDeviceW, VerQueryValueW,
@@ -263,18 +264,11 @@ pub fn last_summary() -> Option<(i64, Vec<(String, f64)>)> {
     Some((checked, apps))
 }
 
-/// Ask Windows for the estimates (UAC), write the report and remember the top
-/// apps. `None` if the prompt was declined.
-pub fn check(owner: HWND) -> Option<PathBuf> {
-    let dir = paths::data_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let csv = dir.join("srum-export.csv");
-    let _ = std::fs::remove_file(&csv);
-    let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
-    let exe = format!(r"{system}\System32\powercfg.exe");
-    winutil::run_elevated(owner, &exe, &format!("/srumutil /output \"{}\" /csv", csv.display()))?;
-    let raw = std::fs::read(&csv).unwrap_or_default();
-    let _ = std::fs::remove_file(&csv);
+/// Turn an export into the report and the summary, both in `dir`, and
+/// delete the export.
+fn from_export(csv: &Path, dir: &Path) -> PathBuf {
+    let raw = std::fs::read(csv).unwrap_or_default();
+    let _ = std::fs::remove_file(csv);
     let text = match raw.as_slice() {
         [0xFF, 0xFE, rest @ ..] => {
             String::from_utf16_lossy(&rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>())
@@ -289,9 +283,43 @@ pub fn check(owner: HWND) -> Option<PathBuf> {
     for (name, pct, _) in rows.iter().take(3) {
         let _ = writeln!(s, "{pct:.1}\t{name}");
     }
-    let _ = std::fs::write(summary_file(), s);
+    let _ = std::fs::write(dir.join("app-energy.txt"), s);
     journal::write("app_energy", &[("apps", usage.apps.len().to_string()), ("bytes", raw.len().to_string())]);
-    Some(path)
+    path
+}
+
+fn powercfg() -> String {
+    format!(r"{}\System32\powercfg.exe", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned()))
+}
+
+/// Export and report into `dir`, already elevated (the helper's job).
+pub fn produce(dir: &Path) -> Option<PathBuf> {
+    let csv = dir.join("srum-export.csv");
+    let _ = std::fs::remove_file(&csv);
+    let ok = std::process::Command::new(powercfg())
+        .args(["/srumutil", "/output", &csv.display().to_string(), "/csv"])
+        .creation_flags(0x0800_0000)
+        .status()
+        .is_ok_and(|s| s.success());
+    ok.then(|| from_export(&csv, dir))
+}
+
+/// Ask Windows for the estimates (through the helper, else UAC), write the
+/// report and remember the top apps. `None` if the prompt was declined.
+pub fn check(owner: HWND) -> Option<PathBuf> {
+    let dir = paths::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if crate::helper::run("energy") == Some(0) {
+        let from = crate::helper::out_dir();
+        for f in ["battery-apps.txt", "app-energy.txt"] {
+            let _ = std::fs::copy(from.join(f), dir.join(f));
+        }
+        return Some(dir.join("battery-apps.txt"));
+    }
+    let csv = dir.join("srum-export.csv");
+    let _ = std::fs::remove_file(&csv);
+    winutil::run_elevated(owner, &powercfg(), &format!("/srumutil /output \"{}\" /csv", csv.display()))?;
+    Some(from_export(&csv, &dir))
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@ pub mod appenergy;
 pub mod charge;
 pub mod daemon;
 pub mod fixes;
+pub mod helper;
 pub mod history;
 pub mod install;
 pub mod journal;

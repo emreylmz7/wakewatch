@@ -978,6 +978,8 @@ fn show_menu(owner: HWND, x: i32, y: i32) {
     const QUIT: usize = 4;
     const LID_GUARD: usize = 5;
     const CHARGE: usize = 6;
+    const HELPER: usize = 7;
+    let helper_on = crate::helper::installed();
     let charge = crate::charge::state();
     let cmd = unsafe {
         let m = CreatePopupMenu();
@@ -994,6 +996,8 @@ fn show_menu(owner: HWND, x: i32, y: i32) {
             let check = if matches!(charge, crate::charge::State::Limited(_)) { MF_CHECKED } else { MF_UNCHECKED };
             AppendMenuW(m, MF_STRING | check, CHARGE, t.as_ptr());
         }
+        let t = wide("Don't ask for admin every time");
+        AppendMenuW(m, MF_STRING | if helper_on { MF_CHECKED } else { MF_UNCHECKED }, HELPER, t.as_ptr());
         AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
         let t = wide("Quit Wakewatch");
         AppendMenuW(m, MF_STRING, QUIT, t.as_ptr());
@@ -1013,6 +1017,16 @@ fn show_menu(owner: HWND, x: i32, y: i32) {
         } else {
             Action::StopAt80
         }),
+        HELPER => match crate::helper::set_up(owner, !helper_on) {
+            Some(true) if !helper_on => balloon(
+                "No more admin prompts",
+                "The charge limit, What used the battery? and Why won't it sleep? now run without asking.",
+                Click::OpenPopup,
+            ),
+            Some(true) => balloon("Helper removed", "Those actions will ask for admin again.", Click::OpenPopup),
+            Some(false) => balloon("Couldn't set up the helper", "Nothing changed. Details are in the journal.", Click::OpenPopup),
+            None => {}
+        },
         QUIT => unsafe {
             PostMessageW(owner, WM_CLOSE, 0, 0);
         },

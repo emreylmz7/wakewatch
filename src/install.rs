@@ -92,10 +92,15 @@ pub fn install() -> io::Result<PathBuf> {
     }
     let _ = was_running;
     start(&daemon)?;
+    // Keep the helper's admin copy in step (asks once, only if it is set up).
+    crate::helper::refresh_copy();
     Ok(target)
 }
 
 pub fn uninstall() -> io::Result<()> {
+    if crate::helper::installed() {
+        let _ = crate::winutil::run_elevated(std::ptr::null_mut(), &daemon_path().display().to_string(), "--helper-uninstall");
+    }
     stop();
     let _ = reg(&["delete", RUN_KEY, "/v", RUN_VALUE, "/f"]);
     let daemon = paths::install_dir().join(DAEMON_EXE);

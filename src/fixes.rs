@@ -102,9 +102,14 @@ pub fn why_awake(owner: HWND, history: Option<&History>) -> Option<PathBuf> {
         quote(&requests.display().to_string()),
         quote(&timers.display().to_string())
     );
-    winutil::run_elevated(owner, "cmd.exe", &cmd)?;
     let read = |p: &PathBuf| std::fs::read(p).map(|b| winutil::decode_console(&b)).unwrap_or_default();
-    let (req_raw, timer_raw) = (read(&requests), read(&timers));
+    let (req_raw, timer_raw) = if crate::helper::run("awake") == Some(0) {
+        let from = crate::helper::out_dir();
+        (read(&from.join("requests.txt")), read(&from.join("waketimers.txt")))
+    } else {
+        winutil::run_elevated(owner, "cmd.exe", &cmd)?;
+        (read(&requests), read(&timers))
+    };
     let _ = std::fs::remove_file(&requests);
     let _ = std::fs::remove_file(&timers);
 

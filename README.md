@@ -52,6 +52,16 @@ The Battery section shows how much charge the battery still holds compared with 
 
 The link at the bottom of the window asks Windows which apps used the battery over the last week (its own per-app estimates, from `powercfg /srumutil`, which needs a UAC prompt). Wakewatch opens a short list (Google Chrome 55%, Windows 18%, ...), notes the apps that used a lot while in the background, and keeps the top three in the Battery section. The raw export is deleted right after reading.
 
+## No admin prompt every time (optional)
+
+The charge limit, *What used the battery?* and *Why won't it sleep?* need admin rights, so each asks through UAC. In the tray menu, **Don't ask for admin every time** sets up a small helper after one prompt:
+
+- a copy of the recorder in `Program Files\Wakewatch`, which only admins can change;
+- one scheduled task per action under `\Wakewatch\` (`charge-80`, `charge-full`, `energy`, `awake`), each with a fixed command line and no input; your account may only start them;
+- results in `ProgramData\Wakewatch`, which only admins can write.
+
+Untick it to remove all of it. `wakewatch install` refreshes the admin copy after an update (one prompt) and `wakewatch uninstall` removes it.
+
 ## Charge limit (MSI laptops)
 
 A battery that sits at 100% while plugged in wears faster. When it has been at 100% for a good part of the plugged-in time lately, the Battery section says so. On MSI laptops it offers **Stop at 80%** (also in the tray menu as *Stop charging at 80%*): Wakewatch sets the same firmware limit MSI Center does, through `MSI_ACPI.Get_Data` / `Set_Data`, after a UAC prompt, and reads the value back to make sure it took. **Charge to 100%** undoes it, for example before a long trip.
