@@ -1,6 +1,6 @@
 [package]
 name = "wakewatch"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "How did your laptop sleep? A tray icon that shows battery drain, wake-ups and sleep crashes from what Windows already logs."
 license = "MIT"
