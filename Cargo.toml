@@ -5,6 +5,7 @@ edition = "2024"
 description = "A tiny flight recorder for Windows laptops: finds out what happened when your PC crashed in its sleep."
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/emreylmz7/wakewatch"
 keywords = ["windows", "sleep", "crash", "battery", "kernel-power"]
 categories = ["command-line-utilities", "os::windows-apis"]
 

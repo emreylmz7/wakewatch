@@ -68,10 +68,6 @@ cargo build --release
 
 Needs Rust 1.85+ (edition 2024). The only dependency is Microsoft's [`windows-sys`](https://crates.io/crates/windows-sys).
 
-## Türkçe
-
-Wakewatch, Windows laptoplar için küçük bir kara kutudur. Laptop uykuya geçip uyanmadıysa, çökmeden önceki son dakikaları (pil, şarj, uyku/uyanma) kaydeder. Bilgisayar yeniden açılınca sade bir çökme raporu yazar. Kurulum: iki dosyayı aynı klasöre koyup `wakewatch install` komutunu çalıştırın. Yönetici izni gerekmez.
-
 ## License
 
 MIT
