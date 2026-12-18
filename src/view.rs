@@ -25,6 +25,8 @@ pub enum Action {
     StopAt80,
     /// Charge to 100% again (asks for admin).
     ChargeFull,
+    /// Which apps used the battery (asks for admin).
+    BatteryApps,
 }
 
 impl Action {
@@ -35,6 +37,7 @@ impl Action {
             Action::WhyAwake => "Why won't it sleep?",
             Action::StopAt80 => "Stop at 80%",
             Action::ChargeFull => "Charge to 100%",
+            Action::BatteryApps => "What used the battery?",
         }
     }
 }
@@ -81,6 +84,8 @@ pub struct BatteryView {
     pub runtime: Option<String>,
     /// About keeping it at 100% while plugged in, and what to do.
     pub charge: Option<ChargeNote>,
+    /// The top apps from the last "What used the battery?" check.
+    pub apps: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -153,6 +158,7 @@ fn battery_view(h: &History, now: i64) -> Option<BatteryView> {
         from: month(first.0),
         runtime,
         charge: None,
+        apps: None,
     })
 }
 

@@ -62,6 +62,7 @@ fn preview(path: &str, theme: Option<&str>, scale: Option<f32>) {
     let mut v = view::build(&h, time::unix_now(), armed);
     if let Some(b) = v.battery.as_mut() {
         b.charge = view::charge_note(wakewatch::charge::state(), h.plugged_full);
+        b.apps = wakewatch::appenergy::summary_line(time::unix_now());
     }
     println!("plugged in at 100%: {:?}, charge limit: {:?}", h.plugged_full, wakewatch::charge::state());
     let light = match theme {
@@ -116,6 +117,9 @@ fn main() -> ExitCode {
             for line in journal::tail(n) {
                 println!("{}", journal::pretty(&line));
             }
+        }
+        "app-report" => {
+            print!("{}", wakewatch::appenergy::report_from_file(args.get(1).map(String::as_str).unwrap_or("")));
         }
         "preview" => preview(
             args.get(1).map(String::as_str).unwrap_or("wakewatch-preview.bmp"),

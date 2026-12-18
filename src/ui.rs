@@ -286,6 +286,7 @@ fn on_data() {
     let mut v = view::build_with(&h, now, armed, &view::lid_guard_events());
     if let Some(b) = v.battery.as_mut() {
         b.charge = view::charge_note(crate::charge::state(), h.plugged_full);
+        b.apps = crate::appenergy::summary_line(now);
     }
     let newest = h.sessions.last().map(|s| s.end);
     let (seen, notified) = load_marks();
@@ -360,6 +361,12 @@ fn run_action(action: Action) {
                 Err(Some(e)) => balloon("Couldn't change the charge limit", &e, Click::OpenPopup),
             }
             refresh();
+        }
+        Action::BatteryApps => {
+            if let Some(path) = crate::appenergy::check(owner) {
+                winutil::open(&path.display().to_string());
+                refresh();
+            }
         }
         Action::WhyAwake => {
             // A clone keeps the state free while the UAC prompt is open.
@@ -701,6 +708,9 @@ fn layout(c: &mut Canvas, v: Option<&View>) -> i32 {
         if let Some(rt) = &b.runtime {
             y = c.text(pad, y, inner, rt, Font::Small, pal.muted, Align::Left, true).bottom;
         }
+        if let Some(apps) = &b.apps {
+            y = c.text(pad, y, inner, apps, Font::Small, pal.muted, Align::Left, true).bottom;
+        }
         if let Some(n) = &b.charge {
             y += c.px(8.0);
             y = c.text(pad, y, inner, &n.text, Font::Small, pal.text, Align::Left, true).bottom;
@@ -717,9 +727,11 @@ fn layout(c: &mut Canvas, v: Option<&View>) -> i32 {
     // Footer
     c.line(0, w, y);
     y += c.px(11.0);
+    let a = c.text(pad, y, inner, Action::BatteryApps.label(), Font::Small, pal.accent, Align::Left, false);
+    c.link(a, Action::BatteryApps);
     let l = c.text(pad, y, inner, Action::WhyAwake.label(), Font::Small, pal.accent, Align::Right, false);
     c.link(l, Action::WhyAwake);
-    l.bottom + c.px(12.0)
+    l.bottom.max(a.bottom) + c.px(12.0)
 }
 
 fn measure(scale: f32, light: bool, v: Option<&View>) -> (i32, i32) {
