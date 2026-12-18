@@ -117,6 +117,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER if wparam == TIMER_SAMPLE => {
             sample("sample", Vec::new());
             ui::check_trip();
+            ui::check_idle();
         }
         WM_TIMER if wparam == lidguard::TIMER_LID => lidguard::tick(hwnd),
         WM_POWERBROADCAST => match wparam {
@@ -126,14 +127,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             PBT_POWERSETTINGCHANGE => {
                 if lidguard::on_setting_change(hwnd, lparam) == Some(true) {
-                    if let Some((_, minutes)) = lidguard::take_report() {
-                        ui::notify(
-                            crate::tr!("Hibernated in the bag", "Çantada hazırda beklemeye alındı"),
-                            &crate::trf!(
-                                "With the lid closed and on battery, your PC stayed awake for {minutes} min. Wakewatch hibernated it to save the battery.",
-                                "Kapak kapalı ve pildeyken bilgisayar {minutes} dk uyanık kaldı. Wakewatch pili korumak için hazırda beklemeye aldı."
-                            ),
+                    if let Some((_, minutes, held)) = lidguard::take_report() {
+                        let mut body = crate::trf!(
+                            "With the lid closed and on battery, your PC stayed awake for {minutes} min. Wakewatch hibernated it to save the battery.",
+                            "Kapak kapalı ve pildeyken bilgisayar {minutes} dk uyanık kaldı. Wakewatch pili korumak için hazırda beklemeye aldı."
                         );
+                        if let Some(h) = held {
+                            body.push(' ');
+                            body.push_str(&crate::trf!("Kept awake by: {}.", "Uyanık tutan: {}.", h.as_str()));
+                        }
+                        ui::notify(crate::tr!("Hibernated in the bag", "Çantada hazırda beklemeye alındı"), &body);
                         ui::refresh();
                     }
                 }

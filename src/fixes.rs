@@ -53,6 +53,30 @@ pub fn turn_off_input_wake(owner: HWND) -> Option<Vec<String>> {
     Some(devices.into_iter().filter(|d| !still.contains(d)).collect())
 }
 
+/// What keeps the PC awake right now, through the helper only: `None` when
+/// the helper is not set up (never a prompt; nobody asked just now).
+pub fn holders_quietly() -> Option<Vec<(String, String, String)>> {
+    if crate::helper::run("awake") != Some(0) {
+        return None;
+    }
+    let raw = std::fs::read(crate::helper::out_dir().join("requests.txt")).map(|b| winutil::decode_console(&b)).ok()?;
+    Some(parse_requests(&raw))
+}
+
+/// `Chrome (Video Wake Lock), Realtek High Definition Audio` for a notification.
+pub fn holders_text(h: &[(String, String, String)]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for (_, who, why) in h {
+        let name = who.strip_suffix(".exe").or_else(|| who.strip_suffix(".EXE")).unwrap_or(who);
+        let name = capital(name);
+        let item = if !why.is_empty() && why.chars().count() <= 28 { format!("{name} ({why})") } else { name };
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out.join(", ")
+}
+
 /// powercfg prints "[DRIVER] name" / "[PROCESS] path" followed by a reason line.
 fn parse_requests(raw: &str) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
@@ -288,6 +312,11 @@ mod tests {
         let raw = "DISPLAY:\r\n[PROCESS] \\Device\\HarddiskVolume3\\Program Files\\Google\\Chrome\\Application\\chrome.exe\r\nVideo Wake Lock\r\n\r\nSYSTEM:\r\n[DRIVER] Realtek High Definition Audio (HDAUDIO\\FUNC_01)\r\nAn audio stream is currently in use.\r\n\r\nAWAYMODE:\r\nYok.\r\n";
         let r = parse_requests(raw);
         assert_eq!(r.len(), 2);
+        assert_eq!(holders_text(&r), "Chrome (Video Wake Lock), Realtek High Definition Audio");
+        assert!(crate::ui::should_check_idle(10 * 60 + 120, 600, false));
+        assert!(!crate::ui::should_check_idle(10 * 60 + 60, 600, false));
+        assert!(!crate::ui::should_check_idle(99_999, 0, false));
+        assert!(!crate::ui::should_check_idle(99_999, 600, true));
         assert_eq!(r[0], ("DISPLAY".into(), "chrome.exe".into(), "Video Wake Lock".into()));
         assert_eq!(r[1].0, "SYSTEM");
         assert_eq!(r[1].1, "Realtek High Definition Audio");

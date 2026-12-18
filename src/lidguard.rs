@@ -52,6 +52,25 @@ pub enum LidAction {
     Unknown,
 }
 
+/// What kept it awake, as a short text (a fixed buffer keeps `State` `Copy`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeldBy([u8; 160], usize);
+
+impl HeldBy {
+    fn new(s: &str) -> Self {
+        let mut b = [0u8; 160];
+        let mut n = s.len().min(160);
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        b[..n].copy_from_slice(&s.as_bytes()[..n]);
+        HeldBy(b, n)
+    }
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0[..self.1]).unwrap_or("")
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct State {
     /// `Some(ts)`: the lid is closed, and the PC has been awake since `ts`
@@ -60,7 +79,7 @@ pub struct State {
     pub lid_closed: bool,
     pub last_action: Option<i64>,
     /// Set when we hibernated it; reported when the lid opens again.
-    pub pending_report: Option<(i64, i64)>,
+    pub pending_report: Option<(i64, i64, Option<HeldBy>)>,
     /// Windows has told us the lid state at least once (it does so right
     /// after we register).
     pub known: bool,
@@ -90,7 +109,7 @@ pub fn should_act(st: &State, now: i64, on_battery: bool, action: LidAction, las
 }
 
 /// When a key or the mouse was last used, in Unix seconds.
-fn last_input(now: i64) -> i64 {
+pub fn last_input(now: i64) -> i64 {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
     if unsafe { GetLastInputInfo(&mut info) } == 0 {
@@ -216,7 +235,7 @@ pub fn on_resume(hwnd: HWND) {
 
 /// Take back the report of what we did while the lid was closed, if any:
 /// `(when, minutes awake)`.
-pub fn take_report() -> Option<(i64, i64)> {
+pub fn take_report() -> Option<(i64, i64, Option<HeldBy>)> {
     STATE.lock().ok().and_then(|mut st| st.pending_report.take())
 }
 
@@ -262,17 +281,55 @@ pub fn tick(hwnd: HWND) {
     let minutes = ((now - since) / 60).max(1);
     if let Ok(mut s) = STATE.lock() {
         s.last_action = Some(now);
-        s.pending_report = Some((now, minutes));
+        s.pending_report = Some((now, minutes, None));
     }
     let mut fields = power.fields();
     fields.push(("awake_min", minutes.to_string()));
     fields.push(("lid_setting", journal::q(&format!("{action:?}"))));
-    journal::write("lid_guard", &fields);
-    enable_shutdown_privilege();
-    // Hibernate; wake-up events off so a bump of the mouse cannot wake it.
-    let ok = unsafe { SetSuspendState(1, 0, 1) } != 0;
-    if !ok {
-        journal::write("note", &[("note", journal::q("lid guard: Windows refused to hibernate"))]);
+    // Asking what held it awake takes a moment: not on the window's thread.
+    std::thread::spawn(move || {
+        let held = crate::fixes::holders_quietly().map(|h| crate::fixes::holders_text(&h)).filter(|s| !s.is_empty());
+        if let Some(h) = &held {
+            fields.push(("held_by", journal::q(h)));
+            if let Ok(mut s) = STATE.lock() {
+                s.pending_report = Some((now, minutes, Some(HeldBy::new(h))));
+            }
+        }
+        journal::write("lid_guard", &fields);
+        enable_shutdown_privilege();
+        // Hibernate; wake-up events off so a bump of the mouse cannot wake it.
+        let ok = unsafe { SetSuspendState(1, 0, 1) } != 0;
+        if !ok {
+            journal::write("note", &[("note", journal::q("lid guard: Windows refused to hibernate"))]);
+        }
+    });
+}
+
+/// Seconds of no input after which Windows turns the screen off or sleeps,
+/// whichever comes first (`0`: never).
+pub fn idle_timeout(on_battery: bool) -> u32 {
+    use windows_sys::Win32::System::Power::PowerReadACValueIndex;
+    const SUB_VIDEO: GUID = GUID::from_u128(0x7516b95f_f776_4464_8c53_06167f40cc99);
+    const VIDEOIDLE: GUID = GUID::from_u128(0x3c0bc021_c8a8_4e07_a973_6b14cbcb2b7e);
+    const SUB_SLEEP: GUID = GUID::from_u128(0x238c9fa8_0aad_41ed_83f4_97be242c8f20);
+    const STANDBYIDLE: GUID = GUID::from_u128(0x29f6c1db_86da_48c5_9fdb_f2b67b1f44da);
+    unsafe {
+        let mut scheme = std::ptr::null_mut();
+        if PowerGetActiveScheme(std::ptr::null_mut(), &mut scheme) != 0 || scheme.is_null() {
+            return 0;
+        }
+        let read = |sub: &GUID, setting: &GUID| {
+            let mut v = 0u32;
+            let err = if on_battery {
+                PowerReadDCValueIndex(std::ptr::null_mut(), scheme, sub, setting, &mut v)
+            } else {
+                PowerReadACValueIndex(std::ptr::null_mut(), scheme, sub, setting, &mut v)
+            };
+            if err == 0 { v } else { 0 }
+        };
+        let (screen, sleep) = (read(&SUB_VIDEO, &VIDEOIDLE), read(&SUB_SLEEP, &STANDBYIDLE));
+        windows_sys::Win32::Foundation::LocalFree(scheme.cast());
+        [screen, sleep].into_iter().filter(|&s| s > 0).min().unwrap_or(0)
     }
 }
 

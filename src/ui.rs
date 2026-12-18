@@ -96,6 +96,17 @@ enum JobResult {
     /// The trip ended and we tried to stop at 80% again (`None`: no helper,
     /// so it needs a click).
     TripEnded(Option<Result<u8, Option<String>>>),
+    /// Programs that kept the screen on or the PC awake while nobody used it.
+    Holders(String),
+}
+
+/// Whether this stretch of idle time was already looked at, and what was
+/// told on which day (once a day for the same culprits).
+static IDLE: Mutex<(bool, i64, String)> = Mutex::new((false, 0, String::new()));
+
+/// Decide whether to ask what keeps the PC awake. Pure, so it can be tested.
+pub fn should_check_idle(idle: i64, timeout: u32, checked: bool) -> bool {
+    timeout > 0 && !checked && idle >= i64::from(timeout) + 120
 }
 static JOB: Mutex<Vec<JobResult>> = Mutex::new(Vec::new());
 /// When we last tried to end a trip, so a failure is not retried every 30 s.
@@ -567,6 +578,48 @@ pub fn check_trip() {
     });
 }
 
+/// Nobody has used the PC for longer than the screen-off or sleep time, yet
+/// it is still awake: ask (through the helper, never a prompt) what holds it,
+/// and say so. Called every 30 s by the recorder.
+pub fn check_idle() {
+    let now = time::unix_now();
+    let idle = now - crate::lidguard::last_input(now);
+    let on_battery = crate::sys::power().ac == Some(false);
+    let checked = match IDLE.lock() {
+        Ok(mut s) => {
+            if idle < 60 {
+                s.0 = false;
+            }
+            s.0
+        }
+        Err(_) => return,
+    };
+    if !should_check_idle(idle, crate::lidguard::idle_timeout(on_battery), checked) {
+        return;
+    }
+    if let Ok(mut s) = IDLE.lock() {
+        s.0 = true;
+    }
+    let Some(o) = with(|t| t.owner as isize) else { return };
+    std::thread::spawn(move || {
+        let Some(h) = fixes::holders_quietly() else { return };
+        let text = fixes::holders_text(&h);
+        if text.is_empty() {
+            return;
+        }
+        let day = now / 86_400;
+        let told = IDLE.lock().map(|s| s.1 == day && s.2 == text).unwrap_or(true);
+        if !told {
+            if let Ok(mut s) = IDLE.lock() {
+                s.1 = day;
+                s.2 = text.clone();
+            }
+            crate::journal::write("held_awake", &[("held_by", crate::journal::q(&text))]);
+            finish(o, JobResult::Holders(text));
+        }
+    });
+}
+
 fn on_one_job(r: JobResult) {
     match r {
         JobResult::Page(action, page) => {
@@ -627,6 +680,14 @@ fn on_one_job(r: JobResult) {
             }
             refresh();
         }
+        JobResult::Holders(text) => balloon(
+            tr!("Something is keeping your PC awake", "Bilgisayarı uyanık tutan bir şey var"),
+            &trf!(
+                "{text}. Windows cannot turn off the screen or sleep while it is there.",
+                "{text}. Bu varken Windows ekranı kapatamıyor ya da uyuyamıyor."
+            ),
+            Click::Run(Action::WhyAwake),
+        ),
         JobResult::TripEnded(r) => {
             match r {
                 Some(Ok(_)) => balloon(
@@ -1082,6 +1143,9 @@ fn layout_main(c: &mut Canvas, v: Option<&View>) -> i32 {
         }
         if let Some(rt) = &b.runtime {
             y = c.text(pad, y, inner, rt, Font::Small, pal.muted, Align::Left, true).bottom;
+        }
+        if let Some(o) = &b.outlook {
+            y = c.text(pad, y, inner, o, Font::Small, pal.muted, Align::Left, true).bottom;
         }
         if let Some(apps) = &b.apps {
             y = c.text(pad, y, inner, apps, Font::Small, pal.muted, Align::Left, true).bottom;

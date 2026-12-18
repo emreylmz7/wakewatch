@@ -139,6 +139,11 @@ fn main() -> ExitCode {
             args.get(3).and_then(|s| s.parse().ok()),
             args.get(4).map(String::as_str),
         ),
+        // Hidden: what holds the PC awake now, through the helper.
+        "holders" => match wakewatch::fixes::holders_quietly() {
+            Some(h) => println!("{}", wakewatch::fixes::holders_text(&h)),
+            None => println!("The helper is not set up."),
+        },
         "nights" => nights(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(14)),
         "report" => match report::latest().and_then(|p| std::fs::read_to_string(p).ok()) {
             Some(text) => println!("{text}"),

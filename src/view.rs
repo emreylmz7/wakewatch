@@ -106,6 +106,8 @@ pub struct BatteryView {
     pub charge: Option<ChargeNote>,
     /// The top apps from the last "What used the battery?" check.
     pub apps: Option<String>,
+    /// Charge cycles and where the trend is heading.
+    pub outlook: Option<String>,
 }
 
 /// A second page inside the window: a report shown in place of the main view.
@@ -319,7 +321,39 @@ fn battery_view(h: &History, now: i64) -> Option<BatteryView> {
         runtime,
         charge: None,
         apps: None,
+        outlook: outlook(h.cycles, health, crate::history::months_until(&h.capacity, now, 50.0)),
     })
+}
+
+/// `About 13 months until it holds half of what it did new.` and the cycles.
+fn outlook(cycles: Option<i64>, health: f64, months: Option<f64>) -> Option<String> {
+    let trend = if health <= 50.0 {
+        Some(tr!(
+            "It holds less than half of what it did new: worth replacing.",
+            "Yeniyken tuttuğunun yarısından azını tutuyor: değiştirmeye değer."
+        )
+        .to_owned())
+    } else {
+        months.map(|m| {
+            let when = if m < 1.5 {
+                tr!("about a month", "yaklaşık bir ayda").to_owned()
+            } else if m < 24.0 {
+                let n = m.round() as i64;
+                trf!("about {n} months", "yaklaşık {n} ayda")
+            } else if m < 60.0 {
+                let n = (m / 12.0).round() as i64;
+                trf!("about {n} years", "yaklaşık {n} yılda")
+            } else {
+                tr!("more than five years", "beş yıldan uzun sürede").to_owned()
+            };
+            trf!("At this pace it reaches 50% in {when}.", "Bu gidişle {when} %50'ye iner.")
+        })
+    };
+    let cycles = cycles.map(|c| trf!("{c} charge cycles.", "{c} şarj döngüsü."));
+    match (cycles, trend) {
+        (Some(c), Some(t)) => Some(format!("{c} {t}")),
+        (c, t) => c.or(t),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -418,13 +452,19 @@ fn join_dates(ts: &[i64]) -> String {
 }
 
 /// `usb_wake_armed`: a mouse or keyboard may still wake the PC.
-/// Times the lid guard hibernated the PC: `(when, minutes it was awake)`,
-/// read from our own journal.
-pub fn lid_guard_events() -> Vec<(i64, i64)> {
+/// Times the lid guard hibernated the PC: `(when, minutes it was awake,
+/// what kept it awake)`, read from our own journal.
+pub fn lid_guard_events() -> Vec<(i64, i64, Option<String>)> {
     crate::journal::tail(3000)
         .iter()
         .filter(|l| crate::journal::field(l, "kind").as_deref() == Some("lid_guard"))
-        .filter_map(|l| Some((crate::journal::field_i64(l, "ts")?, crate::journal::field_i64(l, "awake_min").unwrap_or(1))))
+        .filter_map(|l| {
+            Some((
+                crate::journal::field_i64(l, "ts")?,
+                crate::journal::field_i64(l, "awake_min").unwrap_or(1),
+                crate::journal::field(l, "held_by"),
+            ))
+        })
         .collect()
 }
 
@@ -432,7 +472,7 @@ pub fn build(h: &History, now: i64, usb_wake_armed: bool) -> View {
     build_with(h, now, usb_wake_armed, &[])
 }
 
-pub fn build_with(h: &History, now: i64, usb_wake_armed: bool, guards: &[(i64, i64)]) -> View {
+pub fn build_with(h: &History, now: i64, usb_wake_armed: bool, guards: &[(i64, i64, Option<String>)]) -> View {
     let since = now - WINDOW_DAYS * 86_400;
     let recent: Vec<&Session> = h.sessions.iter().filter(|s| s.end >= since).collect();
     let mut issues = Vec::new();
@@ -477,8 +517,8 @@ pub fn build_with(h: &History, now: i64, usb_wake_armed: bool, guards: &[(i64, i
         });
     }
 
-    let guards: Vec<&(i64, i64)> = guards.iter().filter(|(t, _)| *t >= since).collect();
-    if let Some((last, minutes)) = guards.last() {
+    let guards: Vec<&(i64, i64, Option<String>)> = guards.iter().filter(|g| g.0 >= since).collect();
+    if let Some((last, minutes, held)) = guards.last() {
         let when = format!("{} {}", day_month(*last), time::local_hm(*last));
         let body = if guards.len() == 1 {
             trf!(
@@ -491,6 +531,10 @@ pub fn build_with(h: &History, now: i64, usb_wake_armed: bool, guards: &[(i64, i
                 "Pildeyken kapak kapalı {} uyanık kaldı. Son: {when}, {minutes} dk. Wakewatch her seferinde hazırda beklemeye aldı.",
                 count_word(guards.len())
             )
+        };
+        let body = match held {
+            Some(h) => format!("{body} {}", trf!("Kept awake by: {h}.", "Uyanık tutan: {h}.")),
+            None => body,
         };
         issues.push(Issue {
             level: Level::Warn,
@@ -649,10 +693,11 @@ mod tests {
     #[test]
     fn shows_lid_guard() {
         let now = 1_800_000_000;
-        let v = build_with(&History::default(), now, false, &[(now - 3600, 6), (now - 40 * 86_400, 3)]);
+        let v = build_with(&History::default(), now, false, &[(now - 3600, 6, Some("Chrome (Video Wake Lock)".into())), (now - 40 * 86_400, 3, None)]);
         assert_eq!(v.issues.len(), 1);
         assert_eq!(v.issues[0].title, "Awake with the lid closed");
         assert!(v.issues[0].body.contains("6 min"));
+        assert!(v.issues[0].body.ends_with("Kept awake by: Chrome (Video Wake Lock)."), "{}", v.issues[0].body);
     }
 
     #[test]
@@ -671,6 +716,14 @@ mod tests {
         assert!(n.text.starts_with("Charging to 100% for your trip. It stops at 80% again on "), "{}", n.text);
         assert_eq!(n.action, Some(Action::StopAt80));
         assert_eq!(charge_note(State::TripOver, None).unwrap().action, Some(Action::StopAt80));
+    }
+
+    #[test]
+    fn battery_outlook() {
+        assert_eq!(outlook(None, 60.0, Some(12.6)).unwrap(), "At this pace it reaches 50% in about 13 months.");
+        assert_eq!(outlook(Some(412), 60.0, Some(30.0)).unwrap(), "412 charge cycles. At this pace it reaches 50% in about 3 years.");
+        assert!(outlook(None, 48.0, None).unwrap().contains("worth replacing"));
+        assert_eq!(outlook(None, 60.0, None), None);
     }
 
     #[test]

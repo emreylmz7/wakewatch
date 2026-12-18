@@ -46,7 +46,7 @@ A full charge lasts about 1 h 35 min (2 h 40 min when new).
                                     Why won't it sleep?
 ```
 
-The Battery section shows how much charge the battery still holds compared with when it was new, a small chart of the weekly readings Windows keeps (obvious gauge misreadings are left out), and how long a full charge lasts now.
+The Battery section shows how much charge the battery still holds compared with when it was new, a small chart of the weekly readings Windows keeps (obvious gauge misreadings are left out), and how long a full charge lasts now. With a few months of readings it also says where the trend is heading (*At this pace it reaches 50% in about 2 years.*), and the charge cycle count when the battery reports one (many report 0).
 
 ## What used the battery?
 
@@ -80,6 +80,12 @@ On battery with the lid closed, a laptop should not be awake. When it is (it nev
 - sooner, after about 45 seconds, when it woke up with the lid closed and nobody has touched a key or the mouse since;
 - with wake-up events off for that hibernate, so a bump of the mouse cannot wake it again (your normal wake settings do not change);
 - only on battery: plugged in, a closed lid with an external screen is normal.
+
+With the helper set up, the notification also names what kept it awake (`Kept awake by: Chrome (Video Wake Lock)`).
+
+## Something is keeping it awake
+
+When nobody has used the PC for two minutes longer than the screen-off or sleep time in your power plan, yet it is still awake, Wakewatch asks Windows what holds it (through the helper, so it never prompts) and says so: *Something is keeping your PC awake: Chrome (Video Wake Lock)*. Clicking the notification opens *Why won't it sleep?*. The same culprits are named at most once a day. With the screen and sleep set to "Never" there is nothing to check, so it stays quiet.
 
 When you open the lid you get a short notice, and the window lists it under "Needs attention". Turn it off from the tray menu ("Hibernate if awake with the lid closed"). It uses `SetSuspendState`, which needs no admin rights.
 

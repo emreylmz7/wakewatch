@@ -139,6 +139,33 @@ pub struct History {
     pub runtime_new: Option<i64>,
     /// Share of the recent plugged-in time the battery sat at (nearly) 100%.
     pub plugged_full: Option<f64>,
+    /// Charge cycles, when the battery reports them.
+    pub cycles: Option<i64>,
+}
+
+/// Months until health falls to `target`, going by the trend of the last six
+/// months. `None` without enough history or when it is not falling.
+pub fn months_until(points: &[(i64, f64)], now: i64, target: f64) -> Option<f64> {
+    let recent: Vec<(f64, f64)> = points
+        .iter()
+        .filter(|(t, _)| now - t <= 183 * 86_400)
+        .map(|&(t, v)| ((t - now) as f64 / (30.44 * 86_400.0), v))
+        .collect();
+    let first = recent.first()?.0;
+    let last = recent.last()?;
+    if recent.len() < 4 || last.0 - first < 2.0 {
+        return None;
+    }
+    let n = recent.len() as f64;
+    let (mx, my) = (recent.iter().map(|p| p.0).sum::<f64>() / n, recent.iter().map(|p| p.1).sum::<f64>() / n);
+    let sxx: f64 = recent.iter().map(|p| (p.0 - mx).powi(2)).sum();
+    let sxy: f64 = recent.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+    let slope = sxy / sxx; // percent per month
+    if slope > -0.1 {
+        return None;
+    }
+    let now_value = my + slope * (0.0 - mx);
+    (now_value > target).then(|| (now_value - target) / -slope)
 }
 
 // ---------------------------------------------------------------- reading
@@ -285,6 +312,7 @@ struct Report {
     capacity: Vec<(i64, f64)>,
     runtime_now: Option<i64>,
     runtime_new: Option<i64>,
+    cycles: Option<i64>,
 }
 
 fn section<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
@@ -341,7 +369,9 @@ fn battery_report() -> Report {
             })
         })
         .collect();
-    Report { usage: entries, health, capacity, runtime_now, runtime_new }
+    // Many laptops report 0: then we do not know.
+    let cycles = section(&xml, "Batteries").and_then(|s| text_tag(s, "CycleCount")).and_then(|c| c.parse().ok()).filter(|&c| c > 0);
+    Report { usage: entries, health, capacity, runtime_now, runtime_new, cycles }
 }
 
 fn battery_for(entries: &[UsageEntry], start: i64, end: i64) -> Option<Battery> {
@@ -432,6 +462,7 @@ pub fn load(max_events: u32) -> History {
         runtime_now: report.runtime_now,
         runtime_new: report.runtime_new,
         plugged_full,
+        cycles: report.cycles,
     }
 }
 
@@ -568,6 +599,19 @@ mod tests {
         let r = [(0, false, 100.0), (2 * h, false, 60.0), (4 * h, true, 90.0), (6 * h, false, 50.0)];
         assert_eq!(plugged_full(&r), Some(0.5));
         assert_eq!(plugged_full(&r[..2]), None);
+    }
+
+    #[test]
+    fn trend_to_half() {
+        let now = 1_800_000_000;
+        let month = (30.44 * 86_400.0) as i64;
+        // One point a month, losing one point a month, 60% now.
+        let pts: Vec<(i64, f64)> = (0..6).map(|i| (now - (5 - i) * month, 65.0 - i as f64)).collect();
+        let m = months_until(&pts, now, 50.0).unwrap();
+        assert!((m - 10.0).abs() < 0.2, "{m}");
+        let flat: Vec<(i64, f64)> = (0..6).map(|i| (now - i * month, 60.0)).collect();
+        assert_eq!(months_until(&flat, now, 50.0), None);
+        assert_eq!(months_until(&pts[4..], now, 50.0), None);
     }
 
     #[test]
