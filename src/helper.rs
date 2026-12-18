@@ -19,6 +19,10 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const EXE: &str = "wakewatchd.exe";
 const FOLDER: &str = r"\Wakewatch\";
 
+/// Bump when what the jobs do changes. Updates that only touch the window
+/// then leave the admin copy alone (no prompt).
+pub const VERSION: u32 = 2;
+
 /// The jobs the helper can run, and what each is for.
 pub const JOBS: [(&str, &str); 4] = [
     ("charge-80", "Stop charging the battery at 80%"),
@@ -74,10 +78,10 @@ pub fn run(job: &str) -> Option<i32> {
     }
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(120) {
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(80));
         let now = modified(&done);
         if now.is_some() && now != before {
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(30));
             return std::fs::read_to_string(&done).ok()?.trim().parse().ok();
         }
     }
@@ -195,6 +199,7 @@ pub fn install_main() -> i32 {
         if here != exe {
             std::fs::copy(&here, &exe).map_err(|e| format!("copy: {e}"))?;
         }
+        std::fs::write(out.join("version.txt"), VERSION.to_string()).map_err(|e| e.to_string())?;
         for (job, about) in JOBS {
             let xml = out.join(format!("{job}.xml"));
             let mut bytes = vec![0xFF, 0xFE];
@@ -236,12 +241,16 @@ pub fn set_up(owner: windows_sys::Win32::Foundation::HWND, on: bool) -> Option<b
     Some(code == 0 && installed() == on)
 }
 
-/// After an update, refresh the admin copy so it matches (one prompt).
+/// The jobs' version the admin copy has. Copies from before the version file
+/// are version 2.
+fn installed_version() -> u32 {
+    std::fs::read_to_string(out_dir().join("version.txt")).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(2)
+}
+
+/// After an update, refresh the admin copy if its jobs changed (one prompt).
 pub fn refresh_copy() {
-    let ours = crate::install::daemon_path();
-    let theirs = program_dir().join(EXE);
-    let same = std::fs::read(&ours).ok().zip(std::fs::read(&theirs).ok()).is_some_and(|(a, b)| a == b);
-    if theirs.exists() && !same {
+    if program_dir().join(EXE).exists() && installed_version() != VERSION {
+        let ours = crate::install::daemon_path();
         let _ = winutil::run_elevated(std::ptr::null_mut(), &ours.display().to_string(), "--helper-install");
     }
 }

@@ -29,6 +29,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_TRAY: u32 = WM_APP + 1;
 pub const WM_DATA: u32 = WM_APP + 2;
+/// A slow action finished on its thread; the result waits in `JOB`.
+pub const WM_JOB: u32 = WM_APP + 3;
 pub const TIMER_REFRESH: usize = 2;
 pub const TIMER_AFTER_WAKE: usize = 3;
 const TIMER_RETRY_ICON: usize = 4;
@@ -67,6 +69,8 @@ struct Tray {
     page: Option<Page>,
     scroll: i32,
     max_scroll: i32,
+    /// The page action still running, if the user is waiting for it.
+    waiting: Option<Action>,
 }
 
 thread_local! {
@@ -75,6 +79,13 @@ thread_local! {
 
 /// History read on the helper thread, waiting for the window thread.
 static LOADED: Mutex<Option<(History, bool)>> = Mutex::new(None);
+
+/// What a slow action found, waiting for the window thread.
+enum JobResult {
+    Page(Action, Option<Page>),
+    Charge(Option<u8>, Result<u8, Option<String>>),
+}
+static JOB: Mutex<Option<JobResult>> = Mutex::new(None);
 
 /// Borrow the state briefly. Never call into Windows while holding it:
 /// Windows may call straight back into our window procedures.
@@ -373,7 +384,102 @@ fn run_action(action: Action) {
         }
         Action::StopAt80 | Action::ChargeFull => {
             let limit = (action == Action::StopAt80).then_some(crate::charge::LIMIT);
-            match crate::charge::set(owner, limit) {
+            let o = owner as isize;
+            std::thread::spawn(move || {
+                let r = crate::charge::set(o as HWND, limit);
+                finish(o, JobResult::Charge(limit, r));
+            });
+        }
+        Action::BatteryApps | Action::WhyAwake => {
+            // Asking Windows takes seconds: show the page at once (the last
+            // result if there is one), fill it in when the answer comes.
+            let cached = (action == Action::BatteryApps)
+                .then(crate::appenergy::last_summary)
+                .flatten()
+                .map(|s| {
+                    let mut p = crate::appenergy::page(&s, None);
+                    p.subtitle = format!("{} · updating…", p.subtitle);
+                    p
+                });
+            show_page(cached.unwrap_or_else(|| Page {
+                title: action.page_title().to_owned(),
+                subtitle: "Asking Windows…".into(),
+                note: Some("This takes a few seconds.".into()),
+                ..Default::default()
+            }));
+            with(|t| t.waiting = Some(action));
+            let h = with(|t| t.history.clone()).flatten();
+            let o = owner as isize;
+            std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                let page = if action == Action::BatteryApps {
+                    crate::appenergy::check(o as HWND)
+                        .and_then(|path| crate::appenergy::last_summary().map(|s| crate::appenergy::page(&s, Some(path))))
+                } else {
+                    fixes::why_awake(o as HWND, h.as_ref()).map(|(_, p)| p)
+                };
+                crate::journal::write(
+                    "action",
+                    &[
+                        ("what", crate::journal::q(action.label())),
+                        ("ms", started.elapsed().as_millis().to_string()),
+                        ("ok", page.is_some().to_string()),
+                    ],
+                );
+                finish(o, JobResult::Page(action, page));
+            });
+        }
+        Action::Back => {
+            with(|t| {
+                t.page = None;
+                t.scroll = 0;
+                t.waiting = None;
+            });
+            show_popup(true);
+        }
+        Action::OpenText => {
+            let file = with(|t| t.page.as_ref().and_then(|p| p.file.clone())).flatten();
+            hide_popup();
+            if let Some(f) = file {
+                winutil::open(&f.display().to_string());
+            }
+        }
+    }
+}
+
+/// Hand a finished job to the window thread.
+fn finish(owner: isize, r: JobResult) {
+    if let Ok(mut slot) = JOB.lock() {
+        *slot = Some(r);
+    }
+    unsafe { PostMessageW(owner as HWND, WM_JOB, 0, 0) };
+}
+
+fn on_job() {
+    let Some(r) = JOB.lock().ok().and_then(|mut s| s.take()) else { return };
+    match r {
+        JobResult::Page(action, page) => {
+            let still_waiting = with(|t| t.waiting.take() == Some(action)).unwrap_or(false);
+            match page {
+                Some(p) if still_waiting => {
+                    let scroll = with(|t| t.scroll).unwrap_or(0);
+                    show_page(p);
+                    with(|t| t.scroll = scroll);
+                    show_popup(false);
+                }
+                // Declined at the UAC prompt or nothing came back: leave the page.
+                None if still_waiting => {
+                    with(|t| t.page = None);
+                    hide_popup();
+                }
+                _ => {}
+            }
+            if action == Action::BatteryApps {
+                refresh();
+            }
+        }
+        JobResult::Charge(limit, r) => {
+            match r {
                 Ok(_) if limit.is_some() => balloon(
                     "Charging stops at 80%",
                     "While plugged in, the battery now stops at 80%, which slows wear. Before a long trip, choose Charge to 100%.",
@@ -384,35 +490,6 @@ fn run_action(action: Action) {
                 Err(Some(e)) => balloon("Couldn't change the charge limit", &e, Click::OpenPopup),
             }
             refresh();
-        }
-        Action::BatteryApps => {
-            if let Some(path) = crate::appenergy::check(owner) {
-                if let Some(s) = crate::appenergy::last_summary() {
-                    show_page(crate::appenergy::page(&s, Some(path)));
-                }
-                refresh();
-            }
-        }
-        Action::WhyAwake => {
-            // A clone keeps the state free while the UAC prompt is open.
-            let h = with(|t| t.history.clone()).flatten();
-            if let Some((_, page)) = fixes::why_awake(owner, h.as_ref()) {
-                show_page(page);
-            }
-        }
-        Action::Back => {
-            with(|t| {
-                t.page = None;
-                t.scroll = 0;
-            });
-            show_popup(true);
-        }
-        Action::OpenText => {
-            let file = with(|t| t.page.as_ref().and_then(|p| p.file.clone())).flatten();
-            hide_popup();
-            if let Some(f) = file {
-                winutil::open(&f.display().to_string());
-            }
         }
     }
 }
@@ -1240,6 +1317,7 @@ pub fn init(owner: HWND) {
             page: None,
             scroll: 0,
             max_scroll: 0,
+            waiting: None,
         })
     });
     update_icon(true);
@@ -1282,6 +1360,10 @@ pub fn handle(owner: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
         }
         WM_DATA => {
             on_data();
+            Some(0)
+        }
+        WM_JOB => {
+            on_job();
             Some(0)
         }
         WM_TIMER if wparam == TIMER_REFRESH => {

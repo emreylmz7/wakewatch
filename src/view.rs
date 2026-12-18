@@ -34,6 +34,16 @@ pub enum Action {
 }
 
 impl Action {
+    /// The title of the page an action opens.
+    pub fn page_title(self) -> &'static str {
+        match self {
+            Action::BatteryApps => "What used the battery?",
+            Action::WhyAwake => "Why won't it sleep?",
+            Action::Details => "Sleep history",
+            _ => "",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Action::Details => "Details",
