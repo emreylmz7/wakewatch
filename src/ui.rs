@@ -445,13 +445,18 @@ fn show_page(page: Page) {
 
 /// Actions that open a page keep the window open; the rest close it first.
 fn keeps_window(a: Action) -> bool {
-    matches!(a, Action::Back | Action::Details | Action::BatteryApps | Action::WhyAwake | Action::OpenText)
+    matches!(a, Action::Back | Action::Details | Action::Battery | Action::BatteryApps | Action::WhyAwake | Action::OpenText)
 }
 
 fn run_action(action: Action) {
     let Some(owner) = with(|t| t.owner) else { return };
     match action {
         Action::Details => open_details(),
+        Action::Battery => {
+            if let Some(b) = with(|t| t.view.as_ref().and_then(|v| v.battery.clone())).flatten() {
+                show_page(view::battery_page(&b));
+            }
+        }
         Action::TurnOffUsbWake => {
             if let Some(changed) = fixes::turn_off_input_wake(owner) {
                 let body = if changed.is_empty() {
@@ -985,6 +990,14 @@ fn layout_page(c: &mut Canvas, p: &Page, scroll: i32) -> i32 {
         }
         y += c.px(12.0);
         y = c.text(pad, y, inner, &s.head, Font::Head, pal.muted, Align::Left, false).bottom + c.px(6.0);
+        if let Some((points, from)) = &s.chart {
+            let ch = c.px(40.0);
+            chart(c, pad, y, inner, ch, points);
+            y += ch + c.px(3.0);
+            let r = c.text(pad, y, inner, from, Font::Small, pal.faint, Align::Left, false);
+            c.text(pad, y, inner, tr!("now", "şimdi"), Font::Small, pal.faint, Align::Right, false);
+            y = r.bottom + c.px(10.0);
+        }
         if s.rows.is_empty() {
             if let Some(e) = &s.empty {
                 y = c.text(tx, y, tw, e, Font::Small, pal.muted, Align::Left, true).bottom + c.px(7.0);
@@ -1004,6 +1017,11 @@ fn layout_page(c: &mut Canvas, p: &Page, scroll: i32) -> i32 {
             y = lr.bottom;
             if let Some(sub) = &row.sub {
                 y = c.text(tx, y + c.px(1.0), tw, sub, Font::Small, pal.muted, Align::Left, true).bottom;
+            }
+            if let Some(a) = row.action {
+                let l = c.text(tx, y + c.px(3.0), tw, a.label(), Font::Small, pal.accent, Align::Left, false);
+                c.link(l, a);
+                y = l.bottom;
             }
             y += c.px(8.0);
         }
@@ -1048,119 +1066,76 @@ fn layout_main(c: &mut Canvas, v: Option<&View>) -> i32 {
     let r = c.text(pad, y, inner, "Wakewatch", Font::Title, pal.text, Align::Left, false);
     let days = view::WINDOW_DAYS;
     c.text(pad, y + c.px(2.0), inner, &trf!("last {days} days", "son {days} gün"), Font::Small, pal.faint, Align::Right, false);
-    y = r.bottom + c.px(4.0);
-
-    let (status, color) = match v {
-        None => (tr!("Reading Windows sleep records…", "Windows uyku kayıtları okunuyor…").to_owned(), pal.faint),
-        Some(v) if v.issues.is_empty() => (v.status(), pal.good),
-        Some(v) if v.issues.iter().any(|i| i.level == Level::Bad) => (v.status(), pal.bad),
-        Some(v) => (v.status(), pal.warn),
+    y = r.bottom + c.px(10.0);
+    let Some(v) = v else {
+        let r = c.text(pad, y, inner, tr!("Reading Windows sleep records…", "Windows uyku kayıtları okunuyor…"), Font::Body, pal.muted, Align::Left, false);
+        return r.bottom + c.px(14.0);
     };
-    let r = c.text(pad + c.px(14.0), y, inner, &status, Font::Body, pal.muted, Align::Left, false);
-    dot(c, pad, mid(&r), color);
-    y = r.bottom + c.px(12.0);
-    let Some(v) = v else { return y };
 
-    // Last sleep
-    c.line(0, w, y);
-    y += c.px(12.0);
-    y = c.text(pad, y, inner, tr!("Last sleep", "Son uyku"), Font::Head, pal.muted, Align::Left, false).bottom + c.px(2.0);
+    // The last sleep, at a glance.
     match &v.last {
         None => {
             y = c.text(pad, y, inner, view::no_sleep_yet(), Font::Body, pal.muted, Align::Left, true).bottom;
         }
         Some(l) => {
+            let head = format!("{} · {}", tr!("Last sleep", "Son uyku"), l.span);
+            y = c.text(pad, y, inner, &head, Font::Small, pal.faint, Align::Left, false).bottom;
             y = c.text(pad, y, inner, &l.duration, Font::Big, pal.text, Align::Left, false).bottom;
-            y = c.text(pad, y, inner, &l.when, Font::Small, pal.muted, Align::Left, true).bottom + c.px(8.0);
-            for (k, val) in [(tr!("Battery", "Pil"), &l.battery), (tr!("Woke by", "Uyandıran"), &l.woke)] {
-                let r = c.text(pad, y, inner, k, Font::Body, pal.muted, Align::Left, false);
-                c.text(pad, y, inner, val, Font::Body, pal.text, Align::Right, false);
-                y = r.bottom + c.px(4.0);
-            }
+            let sub = trf!("Battery {} · woken by {}", "Pil {} · uyandıran: {}", l.battery, l.woke);
+            y = c.text(pad, y, inner, &sub, Font::Small, pal.muted, Align::Left, true).bottom;
         }
     }
-    y += c.px(8.0);
+    y += c.px(12.0);
+    c.line(0, w, y);
 
-    // Needs attention
-    if !v.issues.is_empty() {
-        c.line(0, w, y);
-        y += c.px(12.0);
-        y = c.text(pad, y, inner, tr!("Needs attention", "Bakılması gereken"), Font::Head, pal.muted, Align::Left, false).bottom;
-        let tx = pad + c.px(14.0);
-        for (i, issue) in v.issues.iter().enumerate() {
-            if i > 0 {
-                c.line(tx, w - pad, y);
-            }
-            y += c.px(9.0);
-            let lr = c.text(pad, y, inner, issue.action.label(), Font::Small, pal.accent, Align::Right, false);
-            c.link(lr, issue.action);
-            let tw = inner - c.px(14.0) - (lr.right - lr.left) - c.px(14.0);
-            let t = c.text(tx, y, tw, &issue.title, Font::BodyBold, pal.text, Align::Left, false);
-            let color = if issue.level == Level::Bad { pal.bad } else { pal.warn };
-            dot(c, pad, mid(&t), color);
-            y = c.text(tx, t.bottom + c.px(1.0), tw, &issue.body, Font::Small, pal.muted, Align::Left, true).bottom
-                + c.px(9.0);
+    // One line per subject; the details open on click.
+    let tx = pad + c.px(15.0);
+    let row_h = c.px(36.0);
+    let item = |c: &mut Canvas, y: &mut i32, first: bool, dot_color: Option<COLORREF>, label: &str, value: &str, accent: bool, action: Action| {
+        if !first {
+            c.line(pad, w - pad, *y);
         }
-        y += c.px(3.0);
-    }
-
-    // Recent sleeps
-    if !v.rows.is_empty() {
-        c.line(0, w, y);
-        y += c.px(12.0);
-        y = c.text(pad, y, inner, tr!("Recent sleeps", "Son uykular"), Font::Head, pal.muted, Align::Left, false).bottom + c.px(4.0);
-        for row in &v.rows {
-            let r = c.text(pad + c.px(14.0), y, c.px(80.0), &row.day, Font::Small, pal.text, Align::Left, false);
-            if row.flagged {
-                dot(c, pad, mid(&r), pal.warn);
-            }
-            c.text(pad + c.px(94.0), y, c.px(96.0), &row.span, Font::Small, pal.muted, Align::Left, false);
-            c.text(pad, y, inner - c.px(76.0), &row.duration, Font::Small, pal.muted, Align::Right, false);
-            c.text(pad, y, inner, &row.battery, Font::Small, pal.muted, Align::Right, false);
-            y = r.bottom + c.px(5.0);
+        let top = *y;
+        let draw = std::mem::replace(&mut c.draw, false);
+        let probe = c.text(pad, top, inner, "Ag", Font::Body, pal.text, Align::Left, false);
+        c.draw = draw;
+        let th = probe.bottom - probe.top;
+        let ty = top + (row_h - th) / 2;
+        let value = if accent { value.to_owned() } else { format!("{value}  ›") };
+        let vr = c.text(pad, ty, inner, &value, if accent { Font::Small } else { Font::Body }, if accent { pal.accent } else { pal.muted }, Align::Right, false);
+        let lx = if dot_color.is_some() { tx } else { pad };
+        let lr = c.text(lx, ty, inner - (lx - pad) - (vr.right - vr.left) - c.px(12.0), label, Font::Body, pal.text, Align::Left, false);
+        if let Some(col) = dot_color {
+            dot(c, pad, mid(&lr), col);
         }
-        y += c.px(7.0);
+        c.links.push((RECT { left: 0, top, right: w, bottom: top + row_h }, action));
+        *y = top + row_h;
+    };
+    let mut first = true;
+    if v.issues.is_empty() && v.last.is_some() {
+        item(c, &mut y, first, Some(pal.good), &v.status(), "", false, Action::Details);
+        first = false;
     }
-
-    // Battery
+    for issue in &v.issues {
+        let color = if issue.level == Level::Bad { pal.bad } else { pal.warn };
+        let (value, accent) = match issue.action {
+            Action::Details => (view::day_month(issue.at), false),
+            a => (a.label().to_owned(), true),
+        };
+        item(c, &mut y, first, Some(color), &issue.title, &value, accent, issue.action);
+        first = false;
+    }
+    if v.sleeps > 0 {
+        let n = v.sleeps;
+        item(c, &mut y, first, None, tr!("Recent sleeps", "Son uykular"), &trf!("{n}", "{n} uyku"), false, Action::Details);
+        first = false;
+    }
     if let Some(b) = &v.battery {
-        c.line(0, w, y);
-        y += c.px(12.0);
-        y = c.text(pad, y, inner, tr!("Battery", "Pil"), Font::Head, pal.muted, Align::Left, false).bottom + c.px(2.0);
-        let health = trf!("{:.0}% of its original capacity", "Kapasitesi yeninin %{:.0} kadarı", b.health);
-        let r = c.text(pad, y, inner, &health, Font::Body, pal.text, Align::Left, false);
-        if let Some(ch) = &b.change {
-            c.text(pad, y + c.px(1.0), inner, ch, Font::Small, pal.muted, Align::Right, false);
-        }
-        y = r.bottom + c.px(8.0);
-        if b.points.len() >= 3 {
-            let ch = c.px(34.0);
-            chart(c, pad, y, inner, ch, &b.points);
-            y += ch + c.px(3.0);
-            let r = c.text(pad, y, inner, &b.from, Font::Small, pal.faint, Align::Left, false);
-            c.text(pad, y, inner, tr!("now", "şimdi"), Font::Small, pal.faint, Align::Right, false);
-            y = r.bottom + c.px(4.0);
-        }
-        if let Some(rt) = &b.runtime {
-            y = c.text(pad, y, inner, rt, Font::Small, pal.muted, Align::Left, true).bottom;
-        }
-        if let Some(o) = &b.outlook {
-            y = c.text(pad, y, inner, o, Font::Small, pal.muted, Align::Left, true).bottom;
-        }
-        if let Some(apps) = &b.apps {
-            y = c.text(pad, y, inner, apps, Font::Small, pal.muted, Align::Left, true).bottom;
-        }
+        item(c, &mut y, first, None, tr!("Battery health", "Pil sağlığı"), &crate::lang::pct(b.health.round()), false, Action::Battery);
         if let Some(n) = &b.charge {
-            y += c.px(8.0);
-            y = c.text(pad, y, inner, &n.text, Font::Small, pal.text, Align::Left, true).bottom;
-            if let Some(a) = n.action {
-                y += c.px(2.0);
-                let l = c.text(pad, y, inner, a.label(), Font::Small, pal.accent, Align::Left, false);
-                c.link(l, a);
-                y = l.bottom;
-            }
+            let dot_color = n.warn.then_some(pal.warn);
+            item(c, &mut y, false, dot_color, tr!("Charging", "Şarj"), &n.short, false, Action::Battery);
         }
-        y += c.px(12.0);
     }
 
     // Footer
@@ -1401,6 +1376,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             }
             WM_LBUTTONUP => {
                 if let Some(action) = link_at(hwnd) {
+                    crate::journal::write("click", &[("what", crate::journal::q(&format!("{action:?}")))]);
                     if !keeps_window(action) {
                         hide_popup();
                     }

@@ -73,6 +73,7 @@ fn preview(path: &str, theme: Option<&str>, scale: Option<f32>, page: Option<&st
     // A page instead of the main view: history, apps (last check) or awake (asks Windows).
     let page = match page {
         Some("history") => Some(view::history_page(&h)),
+        Some("battery") => v.battery.as_ref().map(view::battery_page),
         Some("apps") => wakewatch::appenergy::last_summary().map(|s| wakewatch::appenergy::page(&s, Some("x".into()))),
         Some("awake") => fixes::why_awake(std::ptr::null_mut(), Some(&h)).map(|(_, p)| p),
         _ => None,

@@ -18,39 +18,26 @@ Click the violet icon next to the clock (on Windows 11 it may start in the hidde
 
 ```
 Wakewatch                                   last 28 days
-• 2 things need attention
----------------------------------------------------------
-Last sleep
+Last sleep · Fri 18 Dec · 01:03 → 10:16
 9 h 13 min
-Fri 18 Dec, 01:03 → 10:16 · hibernate · lid or button
-Battery                                       98% → 96%
-Woke by                                    lid or a key
+Battery 98% → 96% · woken by lid or a key
 ---------------------------------------------------------
-Needs attention
-• Died in its sleep twice                        Details
-  27 Nov 12:57 and 28 Nov 19:52. No blue screen:
-  the power was lost while asleep.
-• USB wake-ups                                  Turn off
-  The mouse or keyboard woke the PC 11 times on its own.
+• Died in its sleep twice                      28 Nov  ›
+• The mouse or keyboard woke it 11 times        Turn off
+  Recent sleeps                                    59  ›
+  Battery health                                  60%  ›
+  Charging                                stops at 80%  ›
 ---------------------------------------------------------
-Recent sleeps
-  Fri 18 Dec   01:03 → 10:16    9 h 13 min    98 → 96%
-  Thu 17 Dec   21:15 → 21:17         2 min   100 → 98%
-  Wed 16 Dec   18:50 → 20:00    1 h 10 min  plugged in
----------------------------------------------------------
-Battery
-60% of its original capacity                 −4 since Jul
-  (a small line chart, Jul → now)
-A full charge lasts about 1 h 35 min (2 h 40 min when new).
----------------------------------------------------------
-                                    Why won't it sleep?
+What used the battery?               Why won't it sleep?
 ```
 
-The Battery section shows how much charge the battery still holds compared with when it was new, a small chart of the weekly readings Windows keeps (obvious gauge misreadings are left out), and how long a full charge lasts now. With a few months of readings it also says where the trend is heading (*At this pace it reaches 50% in about 2 years.*), and the charge cycle count when the battery reports one (many report 0).
+The window keeps to one line per subject; clicking a line opens its details in the same window (**Back** or Esc returns). The problem lines open the full sleep history or offer the fix (*Turn off*).
+
+The Battery page shows how much charge the battery still holds compared with when it was new, a small chart of the weekly readings Windows keeps (obvious gauge misreadings are left out), and how long a full charge lasts now. With a few months of readings it also says where the trend is heading (*At this pace it reaches 50% in about 2 years.*), and the charge cycle count when the battery reports one (many report 0).
 
 ## What used the battery?
 
-The link at the bottom of the window asks Windows which apps used the battery over the last week (its own per-app estimates, from `powercfg /srumutil`, which needs a UAC prompt). Wakewatch opens a short list (Google Chrome 55%, Windows 18%, ...), notes the apps that used a lot while in the background, and keeps the top three in the Battery section. The raw export is deleted right after reading.
+The link at the bottom of the window asks Windows which apps used the battery over the last week (its own per-app estimates, from `powercfg /srumutil`, which needs a UAC prompt). Wakewatch opens a short list (Google Chrome 55%, Windows 18%, ...), notes the apps that used a lot while in the background, and keeps the top three on the Battery page. The raw export is deleted right after reading.
 
 ## No admin prompt every time (optional)
 
@@ -64,7 +51,7 @@ Untick it to remove all of it. `wakewatch install` refreshes the admin copy afte
 
 ## Charge limit (MSI laptops)
 
-A battery that sits at 100% while plugged in wears faster. When it has been at 100% for a good part of the plugged-in time lately, the Battery section says so. On MSI laptops it offers **Stop at 80%** (also in the tray menu as *Stop charging at 80%*): Wakewatch sets the same firmware limit MSI Center does, through `MSI_ACPI.Get_Data` / `Set_Data`, after a UAC prompt, and reads the value back to make sure it took. **Charge to 100% once** is for a long trip: it charges fully for a day, then Wakewatch puts the 80% limit back by itself (without a prompt when the helper below is set up; otherwise a notification asks you to click). Unticking *Stop charging at 80%* in the tray menu turns the limit off for good.
+A battery that sits at 100% while plugged in wears faster. When it has been at 100% for a good part of the plugged-in time lately, the Charging line says so. On MSI laptops it offers **Stop at 80%** (also in the tray menu as *Stop charging at 80%*): Wakewatch sets the same firmware limit MSI Center does, through `MSI_ACPI.Get_Data` / `Set_Data`, after a UAC prompt, and reads the value back to make sure it took. **Charge to 100% once** is for a long trip: it charges fully for a day, then Wakewatch puts the 80% limit back by itself (without a prompt when the helper below is set up; otherwise a notification asks you to click). Unticking *Stop charging at 80%* in the tray menu turns the limit off for good.
 
 It only does this on boards the Linux [msi-ec](https://github.com/BeardOverflow/msi-ec) driver lists with a known charge-limit address, and only if the current value looks like a charge limit. On other laptops it points to the maker's own app instead.
 

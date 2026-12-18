@@ -30,6 +30,8 @@ pub enum Action {
     ChargeOnce,
     /// Which apps used the battery (asks for admin).
     BatteryApps,
+    /// The battery page: health, charging, what used it.
+    Battery,
     /// Back from a page to the main view.
     Back,
     /// Open the page's text file.
@@ -43,6 +45,7 @@ impl Action {
             Action::BatteryApps => tr!("What used the battery?", "Pili ne tüketti?"),
             Action::WhyAwake => tr!("Why won't it sleep?", "Neden uyumuyor?"),
             Action::Details => tr!("Sleep history", "Uyku geçmişi"),
+            Action::Battery => tr!("Battery", "Pil"),
             _ => "",
         }
     }
@@ -56,6 +59,7 @@ impl Action {
             Action::ChargeFull => tr!("Charge to 100%", "%100'e kadar şarj et"),
             Action::ChargeOnce => tr!("Charge to 100% once", "Bir kereliğine %100'e şarj et"),
             Action::BatteryApps => tr!("What used the battery?", "Pili ne tüketti?"),
+            Action::Battery => tr!("Battery", "Pil"),
             Action::Back => tr!("Back", "Geri"),
             Action::OpenText => tr!("Open as text", "Metin olarak aç"),
         }
@@ -86,6 +90,8 @@ pub struct View {
     pub last: Option<LastSleep>,
     pub issues: Vec<Issue>,
     pub rows: Vec<Row>,
+    /// Sleeps in the last [`WINDOW_DAYS`].
+    pub sleeps: usize,
     pub battery_health: Option<f64>,
     pub battery: Option<BatteryView>,
 }
@@ -100,14 +106,16 @@ pub struct BatteryView {
     pub points: Vec<(i64, f64)>,
     /// Month of the first reading, for the chart's left edge.
     pub from: String,
-    /// `A full charge lasts about 1 h 35 min (2 h 40 min when new)`
-    pub runtime: Option<String>,
+    /// How long a full charge lasts now, and lasted when new (`1 h 35 min`).
+    pub runtime_now: Option<String>,
+    pub runtime_new: Option<String>,
+    /// When health reaches 50% at this pace (`in about 2 years`).
+    pub to_half: Option<String>,
+    pub cycles: Option<i64>,
     /// About keeping it at 100% while plugged in, and what to do.
     pub charge: Option<ChargeNote>,
     /// The top apps from the last "What used the battery?" check.
     pub apps: Option<String>,
-    /// Charge cycles and where the trend is heading.
-    pub outlook: Option<String>,
 }
 
 /// A second page inside the window: a report shown in place of the main view.
@@ -128,6 +136,8 @@ pub struct Section {
     pub rows: Vec<PageRow>,
     /// Shown when there are no rows.
     pub empty: Option<String>,
+    /// A small line chart under the heading, with the label of its left edge.
+    pub chart: Option<(Vec<(i64, f64)>, String)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -136,6 +146,8 @@ pub struct PageRow {
     pub value: String,
     pub sub: Option<String>,
     pub flag: Option<Level>,
+    /// A link under the row.
+    pub action: Option<Action>,
 }
 
 /// Every sleep Windows remembers, newest first, and any crash while asleep.
@@ -155,9 +167,10 @@ pub fn history_page(h: &History) -> Page {
                     trf!("Blue screen, code 0x{:X}.", "Mavi ekran, kod 0x{:X}.", c.bugcheck)
                 }),
                 flag: Some(Level::Bad),
+                action: None,
             })
             .collect();
-        sections.push(Section { head: tr!("Died in its sleep", "Uykuda kapandı").into(), rows, empty: None });
+        sections.push(Section { head: tr!("Died in its sleep", "Uykuda kapandı").into(), rows, empty: None, chart: None });
     }
     let rows = h
         .sessions
@@ -189,6 +202,7 @@ pub fn history_page(h: &History) -> Page {
                 value: time::human_duration(s.duration()),
                 sub: Some(sub),
                 flag,
+                action: None,
             }
         })
         .collect();
@@ -196,6 +210,7 @@ pub fn history_page(h: &History) -> Page {
         head: tr!("Sleeps, newest first", "Uykular, en yenisi üstte").into(),
         rows,
         empty: Some(no_sleep_yet().into()),
+        chart: None,
     });
     Page {
         title: Action::Details.page_title().into(),
@@ -214,6 +229,10 @@ pub fn history_page(h: &History) -> Page {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChargeNote {
+    /// For the main window's row: `at most 80%`.
+    pub short: String,
+    /// Charging sits at 100% a lot: worth a look.
+    pub warn: bool,
     pub text: String,
     pub action: Option<Action>,
 }
@@ -225,6 +244,8 @@ pub fn charge_note(state: crate::charge::State, plugged_full: Option<f64>) -> Op
     match state {
         State::Limited(p) => {
             return Some(ChargeNote {
+                short: trf!("stops at {p}%", "en çok %{p}"),
+                warn: false,
                 text: trf!(
                     "Charging stops at {p}% while plugged in, to slow wear.",
                     "Prizdeyken şarj %{p} olunca duruyor; pil daha yavaş yıpranır."
@@ -235,6 +256,8 @@ pub fn charge_note(state: crate::charge::State, plugged_full: Option<f64>) -> Op
         State::FullUntil(until) => {
             let when = format!("{} {}", day_month(until), time::local_hm(until));
             return Some(ChargeNote {
+                short: tr!("100% for a trip", "yol için %100").into(),
+                warn: false,
                 text: trf!(
                     "Charging to 100% for your trip. It stops at 80% again on {when}.",
                     "Yol için %100'e kadar şarj oluyor. %80 sınırı {when} tarihinde kendiliğinden geri gelecek."
@@ -244,6 +267,8 @@ pub fn charge_note(state: crate::charge::State, plugged_full: Option<f64>) -> Op
         }
         State::TripOver => {
             return Some(ChargeNote {
+                short: "100%".replace("100%", &crate::lang::pct(100.0)),
+                warn: true,
                 text: tr!("The one-time full charge is over.", "Bir kerelik tam şarj bitti.").into(),
                 action: Some(Action::StopAt80),
             });
@@ -276,7 +301,7 @@ pub fn charge_note(state: crate::charge::State, plugged_full: Option<f64>) -> Op
         "Plugged in, it sat at 100% {how} lately. {advice}",
         "Son zamanlarda prizdeyken {how} %100'de bekledi. {advice}"
     );
-    Some(ChargeNote { text, action })
+    Some(ChargeNote { short: tr!("often at 100%", "çoğu zaman %100").into(), warn: true, text, action })
 }
 
 fn month(ts: i64) -> String {
@@ -299,66 +324,96 @@ fn battery_view(h: &History, now: i64) -> Option<BatteryView> {
             trf!("+{:.0} {since}", "{since} +{:.0}", diff)
         }
     });
-    let runtime = match (h.runtime_now, h.runtime_new) {
-        (Some(n), Some(d)) => Some(trf!(
-            "A full charge lasts about {} ({} when new).",
-            "Tam şarj yaklaşık {} gidiyor (yeniyken {}).",
-            time::human_duration(n),
-            time::human_duration(d)
-        )),
-        (Some(n), None) => Some(trf!(
-            "A full charge lasts about {}.",
-            "Tam şarj yaklaşık {} gidiyor.",
-            time::human_duration(n)
-        )),
-        _ => None,
-    };
     Some(BatteryView {
         health,
         change,
         points: pts.clone(),
         from: month(first.0),
-        runtime,
+        runtime_now: h.runtime_now.map(time::human_duration),
+        runtime_new: h.runtime_new.map(time::human_duration),
+        to_half: (health > 50.0).then(|| crate::history::months_until(&h.capacity, now, 50.0).map(in_months)).flatten(),
+        cycles: h.cycles,
         charge: None,
         apps: None,
-        outlook: outlook(h.cycles, health, crate::history::months_until(&h.capacity, now, 50.0)),
     })
 }
 
-/// `About 13 months until it holds half of what it did new.` and the cycles.
-fn outlook(cycles: Option<i64>, health: f64, months: Option<f64>) -> Option<String> {
-    let trend = if health <= 50.0 {
-        Some(tr!(
-            "It holds less than half of what it did new: worth replacing.",
-            "Yeniyken tuttuğunun yarısından azını tutuyor: değiştirmeye değer."
-        )
-        .to_owned())
+/// `in about 13 months` / `yaklaşık 13 ayda`
+fn in_months(m: f64) -> String {
+    if m < 1.5 {
+        tr!("in about a month", "yaklaşık bir ayda").to_owned()
+    } else if m < 24.0 {
+        let n = m.round() as i64;
+        trf!("in about {n} months", "yaklaşık {n} ayda")
+    } else if m < 60.0 {
+        let n = (m / 12.0).round() as i64;
+        trf!("in about {n} years", "yaklaşık {n} yılda")
     } else {
-        months.map(|m| {
-            let when = if m < 1.5 {
-                tr!("about a month", "yaklaşık bir ayda").to_owned()
-            } else if m < 24.0 {
-                let n = m.round() as i64;
-                trf!("about {n} months", "yaklaşık {n} ayda")
-            } else if m < 60.0 {
-                let n = (m / 12.0).round() as i64;
-                trf!("about {n} years", "yaklaşık {n} yılda")
-            } else {
-                tr!("more than five years", "beş yıldan uzun sürede").to_owned()
-            };
-            trf!("At this pace it reaches 50% in {when}.", "Bu gidişle {when} %50'ye iner.")
-        })
-    };
-    let cycles = cycles.map(|c| trf!("{c} charge cycles.", "{c} şarj döngüsü."));
-    match (cycles, trend) {
-        (Some(c), Some(t)) => Some(format!("{c} {t}")),
-        (c, t) => c.or(t),
+        tr!("in more than five years", "beş yıldan uzun sürede").to_owned()
     }
+}
+
+/// `Holds 60% of what it did new`
+pub fn health_text(health: f64) -> String {
+    trf!("{:.0}% of its original capacity", "Kapasitesi yeninin %{:.0} kadarı", health)
+}
+
+/// The battery page: health over time, runtime, charging and the top apps.
+pub fn battery_page(b: &BatteryView) -> Page {
+    let mut rows = Vec::new();
+    if b.health <= 50.0 {
+        rows.push(PageRow {
+            label: tr!("Worth replacing", "Değiştirmeye değer").into(),
+            sub: Some(tr!("It holds less than half of what it did new.", "Yeniyken tuttuğunun yarısından azını tutuyor.").into()),
+            flag: Some(Level::Bad),
+            ..Default::default()
+        });
+    }
+    if let Some(n) = &b.runtime_now {
+        rows.push(PageRow {
+            label: tr!("A full charge lasts", "Tam şarj").into(),
+            value: trf!("about {n}", "yaklaşık {n}"),
+            sub: b.runtime_new.as_ref().map(|d| trf!("{d} when new.", "Yeniyken {d}.")),
+            ..Default::default()
+        });
+    }
+    if let Some(t) = &b.to_half {
+        rows.push(PageRow { label: tr!("Reaches 50%", "%50'ye iner").into(), value: t.clone(), ..Default::default() });
+    }
+    if let Some(c) = b.cycles {
+        rows.push(PageRow { label: tr!("Charge cycles", "Şarj döngüsü").into(), value: c.to_string(), ..Default::default() });
+    }
+    let mut sections = vec![Section {
+        head: tr!("Capacity", "Kapasite").into(),
+        rows,
+        empty: None,
+        chart: (b.points.len() >= 3).then(|| (b.points.clone(), b.from.clone())),
+    }];
+    if let Some(n) = &b.charge {
+        sections.push(Section {
+            head: tr!("Charging", "Şarj").into(),
+            rows: vec![PageRow {
+                label: capital(&n.short),
+                sub: Some(n.text.clone()),
+                flag: n.warn.then_some(Level::Warn),
+                action: n.action,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+    let subtitle = match &b.change {
+        Some(c) => format!("{} · {c}", health_text(b.health)),
+        None => health_text(b.health),
+    };
+    Page { title: Action::Battery.page_title().into(), subtitle, sections, note: b.apps.clone(), file: None }
 }
 
 #[derive(Clone, Debug)]
 pub struct LastSleep {
     pub duration: String,
+    /// `Fri 18 Dec · 01:03 → 10:16`
+    pub span: String,
     pub when: String,
     pub battery: String,
     pub woke: String,
@@ -551,7 +606,7 @@ pub fn build_with(h: &History, now: i64, usb_wake_armed: bool, guards: &[(i64, i
         let who = if usb { mouse_or_keyboard().to_owned() } else { capital(&short_wake(&last.wake)) };
         issues.push(Issue {
             level: Level::Warn,
-            title: if usb { tr!("USB wake-ups", "USB uyandırmaları").into() } else { woken_title().into() },
+            title: trf!("{who} woke it {}", "{who} {} uyandırdı", count_word(woken.len())),
             body: trf!(
                 "{who} woke the PC {} on its own. Last: {}.",
                 "{who} bilgisayarı {} kendiliğinden uyandırdı. Son: {}.",
@@ -565,6 +620,7 @@ pub fn build_with(h: &History, now: i64, usb_wake_armed: bool, guards: &[(i64, i
 
     let last = h.sessions.last().map(|s| LastSleep {
         duration: time::human_duration(s.duration()),
+        span: format!("{} · {} → {}", day(s.start), time::local_hm(s.start), time::local_hm(s.end)),
         when: format!(
             "{}, {} → {} · {}{}",
             day(s.start),
@@ -596,7 +652,7 @@ pub fn build_with(h: &History, now: i64, usb_wake_armed: bool, guards: &[(i64, i
         })
         .collect();
 
-    View { last, issues, rows, battery_health: h.battery_health, battery: battery_view(h, now) }
+    View { last, issues, rows, sleeps: recent.len(), battery_health: h.battery_health, battery: battery_view(h, now) }
 }
 
 impl View {
@@ -680,7 +736,7 @@ mod tests {
         };
         let v = build(&h, now, true);
         let titles: Vec<&str> = v.issues.iter().map(|i| i.title.as_str()).collect();
-        assert_eq!(titles, ["Died in its sleep once", "Battery drained while asleep", "USB wake-ups"]);
+        assert_eq!(titles, ["Died in its sleep once", "Battery drained while asleep", "The mouse or keyboard woke it once"]);
         assert_eq!(v.issues[2].action, Action::TurnOffUsbWake);
         assert!(v.issues[2].body.contains("once"));
         assert_eq!(v.rows.len(), 4);
@@ -720,10 +776,26 @@ mod tests {
 
     #[test]
     fn battery_outlook() {
-        assert_eq!(outlook(None, 60.0, Some(12.6)).unwrap(), "At this pace it reaches 50% in about 13 months.");
-        assert_eq!(outlook(Some(412), 60.0, Some(30.0)).unwrap(), "412 charge cycles. At this pace it reaches 50% in about 3 years.");
-        assert!(outlook(None, 48.0, None).unwrap().contains("worth replacing"));
-        assert_eq!(outlook(None, 60.0, None), None);
+        assert_eq!(in_months(12.6), "in about 13 months");
+        assert_eq!(in_months(30.0), "in about 3 years");
+        let mut b = BatteryView {
+            health: 60.0,
+            change: None,
+            points: Vec::new(),
+            from: String::new(),
+            runtime_now: Some("1 h 35 min".into()),
+            runtime_new: Some("2 h 40 min".into()),
+            to_half: Some(in_months(30.0)),
+            cycles: Some(412),
+            charge: charge_note(crate::charge::State::Limited(80), None),
+            apps: None,
+        };
+        let p = battery_page(&b);
+        let labels: Vec<&str> = p.sections.iter().flat_map(|s| s.rows.iter().map(|r| r.label.as_str())).collect();
+        assert_eq!(labels, ["A full charge lasts", "Reaches 50%", "Charge cycles", "Stops at 80%"]);
+        assert_eq!(p.sections[1].rows[0].action, Some(Action::ChargeOnce));
+        b.health = 48.0;
+        assert_eq!(battery_page(&b).sections[0].rows[0].flag, Some(Level::Bad));
     }
 
     #[test]
@@ -736,7 +808,7 @@ mod tests {
         };
         let v = build(&h, now, true);
         assert_eq!(v.status(), "Bakılması gereken 1 şey var");
-        assert_eq!(v.issues[0].title, "USB uyandırmaları");
+        assert_eq!(v.issues[0].title, "Fare ya da klavye 1 kez uyandırdı");
         assert!(v.issues[0].body.starts_with("Fare ya da klavye bilgisayarı 1 kez"), "{}", v.issues[0].body);
         assert_eq!(v.last.as_ref().unwrap().battery, "%98 → %96");
         assert_eq!(time::human_duration(8 * 3600 + 5 * 60), "8 sa 05 dk");

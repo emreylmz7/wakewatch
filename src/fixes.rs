@@ -149,9 +149,11 @@ pub fn awake_page(reqs: &[(String, String, String)], armed: &[String], timers: &
                     format!("{}: {why}", capital(section_meaning(section)))
                 }),
                 flag: Some(Level::Warn),
+                action: None,
             })
             .collect(),
         empty: Some(nothing_awake().into()),
+        chart: None,
     };
     let devices = Section {
         head: tr!("May wake it from sleep", "Uykudan uyandırabilir").into(),
@@ -162,9 +164,11 @@ pub fn awake_page(reqs: &[(String, String, String)], armed: &[String], timers: &
                 value: String::new(),
                 sub: Some(device_note(d)).filter(|n| !n.is_empty()).map(str::to_owned),
                 flag: None,
+                action: None,
             })
             .collect(),
         empty: Some(tr!("No devices.", "Aygıt yok.").into()),
+        chart: None,
     };
     let timer_rows = Section {
         head: tr!("Wake timers", "Uyandırma zamanlayıcıları").into(),
@@ -178,6 +182,7 @@ pub fn awake_page(reqs: &[(String, String, String)], armed: &[String], timers: &
             tr!("No program asked Windows to wake the PC later.", "Hiçbir program bilgisayarı sonra uyandırmak istememiş.")
                 .into(),
         ),
+        chart: None,
     };
     Page {
         title: crate::view::Action::WhyAwake.page_title().into(),

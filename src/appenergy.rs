@@ -334,6 +334,7 @@ pub fn page(s: &Summary, file: Option<PathBuf>) -> crate::view::Page {
                 value: crate::lang::pct(*pct),
                 sub: heavy_bg.then(|| trf!("{b} of it while in the background", "{b} kadarı arka plandayken")),
                 flag: (heavy_bg && *bg >= 5.0).then_some(Level::Warn),
+                action: None,
             }
         })
         .collect();
@@ -344,6 +345,7 @@ pub fn page(s: &Summary, file: Option<PathBuf>) -> crate::view::Page {
             head: tr!("Share of the energy apps used", "Uygulamaların enerji payı").into(),
             rows,
             empty: Some(no_records().into()),
+            chart: None,
         }],
         note: Some(note().into()),
         file,
