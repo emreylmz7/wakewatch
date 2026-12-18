@@ -68,6 +68,8 @@ A battery that sits at 100% while plugged in wears faster. When it has been at 1
 
 It only does this on boards the Linux [msi-ec](https://github.com/BeardOverflow/msi-ec) driver lists with a known charge-limit address, and only if the current value looks like a charge limit. On other laptops it points to the maker's own app instead.
 
+*Full sleep history*, *What used the battery?* and *Why won't it sleep?* open as a page inside the same window, with **Back** (or Esc) to return; long pages scroll with the mouse wheel. **Open as text** still gives the plain-text report.
+
 It follows the Windows light or dark theme. After a sleep that went wrong (fast battery drain, or woken by a device), a short Windows notification says so.
 
 ## Lid guard

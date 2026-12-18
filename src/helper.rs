@@ -157,11 +157,15 @@ fn user_sid() -> Option<String> {
     (sid.starts_with("S-1-") && sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).then_some(sid)
 }
 
-/// Lock a folder to admins and SYSTEM; the user can only read it.
+/// Lock a folder to admins and SYSTEM; the user can only read it. The rights
+/// are set on the folder alone; what is inside goes back to inheriting them
+/// (applying folder rights to files directly would leave them unreadable).
 fn lock(dir: &Path) -> bool {
     let d = dir.display().to_string();
+    let inside = dir.join("*").display().to_string();
     let icacls = system32("icacls.exe");
     let run = |args: &[&str]| quiet(&icacls).args(args).output().map(|o| o.status.success()).unwrap_or(false);
+    let has_files = std::fs::read_dir(dir).map(|mut r| r.next().is_some()).unwrap_or(false);
     run(&[&d, "/setowner", "*S-1-5-32-544", "/T", "/C", "/Q"])
         && run(&[
             &d,
@@ -170,10 +174,9 @@ fn lock(dir: &Path) -> bool {
             "*S-1-5-32-544:(OI)(CI)F",
             "*S-1-5-18:(OI)(CI)F",
             "*S-1-5-32-545:(OI)(CI)RX",
-            "/T",
-            "/C",
             "/Q",
         ])
+        && (!has_files || run(&[&inside, "/reset", "/T", "/C", "/Q"]))
 }
 
 /// `wakewatchd --helper-install`, run once with admin rights.

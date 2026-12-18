@@ -5,7 +5,7 @@
 //! posts `WM_DATA` back when it is done.
 
 use crate::history::{self, History, Verdict, Wake};
-use crate::view::{self, Action, Level, View};
+use crate::view::{self, Action, Level, Page, View};
 use crate::winutil::{self, wide};
 use crate::{fixes, paths, time};
 use std::cell::RefCell;
@@ -63,6 +63,10 @@ struct Tray {
     focused: bool,
     balloon_click: Option<Click>,
     pending_balloon: Option<(String, String, Click)>,
+    /// A report shown in place of the main view, and how far it is scrolled.
+    page: Option<Page>,
+    scroll: i32,
+    max_scroll: i32,
 }
 
 thread_local! {
@@ -317,17 +321,36 @@ fn on_data() {
 
 // ---------------------------------------------------------------- actions
 
-fn open_details() {
-    let Some(text) = with(|t| t.history.as_ref().map(|h| history::text(h, 300))).flatten() else { return };
+/// Write the full sleep history as text; returns the file.
+fn write_history() -> Option<PathBuf> {
+    let text = with(|t| t.history.as_ref().map(|h| history::text(h, 300))).flatten()?;
     let path = paths::data_dir().join("sleep-history.txt");
     let header = "SLEEP HISTORY (from Windows logs, newest last)\n\
         ==============================================\n\
         !  = needs a look,  !! = a real problem\n\
         why  = what sent it to sleep, woke = what woke it up\n\
         %/h  = battery lost per hour while asleep on battery\n\n";
-    if std::fs::write(&path, format!("{header}{text}")).is_ok() {
-        winutil::open(&path.display().to_string());
-    }
+    std::fs::write(&path, format!("{header}{text}")).ok()?;
+    Some(path)
+}
+
+fn open_details() {
+    let Some(mut page) = with(|t| t.history.as_ref().map(view::history_page)).flatten() else { return };
+    page.file = write_history();
+    show_page(page);
+}
+
+fn show_page(page: Page) {
+    with(|t| {
+        t.page = Some(page);
+        t.scroll = 0;
+    });
+    show_popup(true);
+}
+
+/// Actions that open a page keep the window open; the rest close it first.
+fn keeps_window(a: Action) -> bool {
+    matches!(a, Action::Back | Action::Details | Action::BatteryApps | Action::WhyAwake | Action::OpenText)
 }
 
 fn run_action(action: Action) {
@@ -364,15 +387,31 @@ fn run_action(action: Action) {
         }
         Action::BatteryApps => {
             if let Some(path) = crate::appenergy::check(owner) {
-                winutil::open(&path.display().to_string());
+                if let Some(s) = crate::appenergy::last_summary() {
+                    show_page(crate::appenergy::page(&s, Some(path)));
+                }
                 refresh();
             }
         }
         Action::WhyAwake => {
             // A clone keeps the state free while the UAC prompt is open.
             let h = with(|t| t.history.clone()).flatten();
-            if let Some(path) = fixes::why_awake(owner, h.as_ref()) {
-                winutil::open(&path.display().to_string());
+            if let Some((_, page)) = fixes::why_awake(owner, h.as_ref()) {
+                show_page(page);
+            }
+        }
+        Action::Back => {
+            with(|t| {
+                t.page = None;
+                t.scroll = 0;
+            });
+            show_popup(true);
+        }
+        Action::OpenText => {
+            let file = with(|t| t.page.as_ref().and_then(|p| p.file.clone())).flatten();
+            hide_popup();
+            if let Some(f) = file {
+                winutil::open(&f.display().to_string());
             }
         }
     }
@@ -603,8 +642,109 @@ fn mid(r: &RECT) -> i32 {
     (r.top + r.bottom) / 2
 }
 
-/// Draw (or only measure) the window. Returns its height.
-fn layout(c: &mut Canvas, v: Option<&View>) -> i32 {
+fn fill(c: &Canvas, top: i32, bottom: i32) {
+    if c.draw {
+        unsafe {
+            let b = CreateSolidBrush(c.pal.bg);
+            FillRect(c.hdc, &RECT { left: 0, top, right: c.width, bottom }, b);
+            DeleteObject(b);
+        }
+    }
+}
+
+/// The page's fixed top: title, Back, subtitle and a rule. Returns its height.
+fn page_header(c: &mut Canvas, p: &Page) -> i32 {
+    let pal = c.pal;
+    let pad = c.px(18.0);
+    let inner = c.width - 2 * pad;
+    let mut y = c.px(14.0);
+    let back = c.text(pad, y + c.px(2.0), inner, &format!("‹ {}", Action::Back.label()), Font::Small, pal.accent, Align::Right, false);
+    c.link(back, Action::Back);
+    let r = c.text(pad, y, inner - (back.right - back.left) - c.px(12.0), &p.title, Font::Title, pal.text, Align::Left, false);
+    y = r.bottom + c.px(2.0);
+    y = c.text(pad, y, inner, &p.subtitle, Font::Small, pal.muted, Align::Left, true).bottom + c.px(12.0);
+    c.line(0, c.width, y);
+    y + c.px(1.0).max(1)
+}
+
+/// Draw (or only measure) a page, scrolled by `scroll`. Returns the height
+/// of the whole page, unscrolled.
+fn layout_page(c: &mut Canvas, p: &Page, scroll: i32) -> i32 {
+    let pal = c.pal;
+    let pad = c.px(18.0);
+    let w = c.width;
+    let inner = w - 2 * pad;
+    let tx = pad + c.px(14.0);
+    let tw = inner - c.px(14.0);
+
+    // Measure the header without drawing it: the content goes under it.
+    let (draw, links) = (c.draw, c.links.len());
+    c.draw = false;
+    let head = page_header(c, p);
+    c.draw = draw;
+    c.links.truncate(links);
+
+    let mut y = head - scroll;
+    for (i, s) in p.sections.iter().enumerate() {
+        if i > 0 {
+            c.line(0, w, y);
+        }
+        y += c.px(12.0);
+        y = c.text(pad, y, inner, &s.head, Font::Head, pal.muted, Align::Left, false).bottom + c.px(6.0);
+        if s.rows.is_empty() {
+            if let Some(e) = &s.empty {
+                y = c.text(tx, y, tw, e, Font::Small, pal.muted, Align::Left, true).bottom + c.px(7.0);
+            }
+        }
+        for row in &s.rows {
+            let vw = if row.value.is_empty() {
+                0
+            } else {
+                let r = c.text(pad, y, inner, &row.value, Font::Body, pal.text, Align::Right, false);
+                r.right - r.left + c.px(12.0)
+            };
+            let lr = c.text(tx, y, tw - vw, &row.label, Font::Body, pal.text, Align::Left, false);
+            if let Some(level) = row.flag {
+                dot(c, pad, mid(&lr), if level == Level::Bad { pal.bad } else { pal.warn });
+            }
+            y = lr.bottom;
+            if let Some(sub) = &row.sub {
+                y = c.text(tx, y + c.px(1.0), tw, sub, Font::Small, pal.muted, Align::Left, true).bottom;
+            }
+            y += c.px(8.0);
+        }
+        y += c.px(4.0);
+    }
+    if let Some(n) = &p.note {
+        c.line(0, w, y);
+        y += c.px(12.0);
+        y = c.text(pad, y, inner, n, Font::Small, pal.muted, Align::Left, true).bottom + c.px(12.0);
+    }
+    if p.file.is_some() {
+        c.line(0, w, y);
+        y += c.px(11.0);
+        let l = c.text(pad, y, inner, Action::OpenText.label(), Font::Small, pal.accent, Align::Left, false);
+        c.link(l, Action::OpenText);
+        y = l.bottom + c.px(12.0);
+    }
+
+    // Links scrolled under the header must not catch clicks.
+    c.links.retain(|(r, _)| r.top >= head);
+    fill(c, 0, head);
+    page_header(c, p);
+    y + scroll
+}
+
+/// Draw (or only measure) the window: the page if one is open, else the main
+/// view. Returns its full height.
+fn layout(c: &mut Canvas, v: Option<&View>, page: Option<&Page>, scroll: i32) -> i32 {
+    match page {
+        Some(p) => layout_page(c, p, scroll),
+        None => layout_main(c, v),
+    }
+}
+
+fn layout_main(c: &mut Canvas, v: Option<&View>) -> i32 {
     let pal = c.pal;
     let pad = c.px(18.0);
     let w = c.width;
@@ -734,14 +874,14 @@ fn layout(c: &mut Canvas, v: Option<&View>) -> i32 {
     l.bottom.max(a.bottom) + c.px(12.0)
 }
 
-fn measure(scale: f32, light: bool, v: Option<&View>) -> (i32, i32) {
+fn measure(scale: f32, light: bool, v: Option<&View>, page: Option<&Page>) -> (i32, i32) {
     unsafe {
         let screen = GetDC(std::ptr::null_mut());
         let dc = CreateCompatibleDC(screen);
         let width = (WIDTH * scale).round() as i32;
         let h = {
             let mut c = Canvas::new(dc, scale, width, light, false);
-            layout(&mut c, v)
+            layout(&mut c, v, page, 0)
         };
         DeleteDC(dc);
         ReleaseDC(std::ptr::null_mut(), screen);
@@ -750,7 +890,17 @@ fn measure(scale: f32, light: bool, v: Option<&View>) -> (i32, i32) {
 }
 
 /// Paint into `hdc` through an off-screen bitmap (no flicker).
-fn paint_into(hdc: HDC, width: i32, height: i32, scale: f32, light: bool, v: Option<&View>) -> Vec<(RECT, Action)> {
+#[allow(clippy::too_many_arguments)]
+fn paint_into(
+    hdc: HDC,
+    width: i32,
+    height: i32,
+    scale: f32,
+    light: bool,
+    v: Option<&View>,
+    page: Option<&Page>,
+    scroll: i32,
+) -> Vec<(RECT, Action)> {
     unsafe {
         let mem = CreateCompatibleDC(hdc);
         let bmp = CreateCompatibleBitmap(hdc, width, height);
@@ -761,7 +911,7 @@ fn paint_into(hdc: HDC, width: i32, height: i32, scale: f32, light: bool, v: Opt
         DeleteObject(brush);
         let links = {
             let mut c = Canvas::new(mem, scale, width, light, true);
-            layout(&mut c, v);
+            layout(&mut c, v, page, scroll);
             std::mem::take(&mut c.links)
         };
         BitBlt(hdc, 0, 0, width, height, mem, 0, 0, SRCCOPY);
@@ -774,15 +924,15 @@ fn paint_into(hdc: HDC, width: i32, height: i32, scale: f32, light: bool, v: Opt
 
 /// Render the window to a .bmp file without showing anything (for checking
 /// the look, and for screenshots in the README).
-pub fn render_to_file(v: Option<&View>, light: bool, scale: f32, path: &std::path::Path) -> std::io::Result<()> {
-    let (width, height) = measure(scale, light, v);
+pub fn render_to_file(v: Option<&View>, page: Option<&Page>, light: bool, scale: f32, path: &std::path::Path) -> std::io::Result<()> {
+    let (width, height) = measure(scale, light, v, page);
     let mut pixels = vec![0u8; (width * height * 4) as usize];
     unsafe {
         let screen = GetDC(std::ptr::null_mut());
         let dc = CreateCompatibleDC(screen);
         let bmp = CreateCompatibleBitmap(screen, width, height);
         let old = SelectObject(dc, bmp);
-        paint_into(dc, width, height, scale, light, v);
+        paint_into(dc, width, height, scale, light, v, page, 0);
         SelectObject(dc, old);
         let mut info: BITMAPINFO = std::mem::zeroed();
         info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
@@ -814,7 +964,7 @@ pub fn render_to_file(v: Option<&View>, light: bool, scale: f32, path: &std::pat
 // ---------------------------------------------------------------- popup window
 
 fn show_popup(activate: bool) {
-    let Some((popup, view)) = with(|t| (t.popup, t.view.clone())) else { return };
+    let Some((popup, view, page)) = with(|t| (t.popup, t.view.clone(), t.page.clone())) else { return };
     let light = winutil::light_theme();
     unsafe {
         let mut pt = POINT { x: 0, y: 0 };
@@ -826,15 +976,19 @@ fn show_popup(activate: bool) {
         let (mut dx, mut dy) = (96u32, 96u32);
         GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
         let scale = dx as f32 / 96.0;
-        let (w, h) = measure(scale, light, view.as_ref());
+        let (w, full_h) = measure(scale, light, view.as_ref(), page.as_ref());
         let gap = (12.0 * scale).round() as i32;
         let (work, full) = (mi.rcWork, mi.rcMonitor);
+        // Taller than the screen: show what fits and scroll the rest.
+        let h = full_h.min(work.bottom - work.top - 2 * gap);
         // Sit in the corner next to the taskbar, wherever the taskbar is.
         let x = if work.left > full.left { work.left + gap } else { work.right - w - gap };
         let y = if work.top > full.top { work.top + gap } else { work.bottom - h - gap };
         with(|t| {
             t.light = light;
             t.scale = scale;
+            t.max_scroll = full_h - h;
+            t.scroll = t.scroll.clamp(0, t.max_scroll);
         });
         let dark: u32 = if light { 0 } else { 1 };
         DwmSetWindowAttribute(popup, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, (&dark as *const u32).cast(), 4);
@@ -857,6 +1011,8 @@ fn hide_popup() {
     let Some(popup) = with(|t| {
         t.hidden_at = unsafe { GetTickCount64() };
         t.focused = false;
+        t.page = None;
+        t.scroll = 0;
         t.popup
     }) else {
         return;
@@ -899,8 +1055,10 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                 let hdc = BeginPaint(hwnd, &mut ps);
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
-                if let Some((view, light, scale)) = with(|t| (t.view.clone(), t.light, t.scale)) {
-                    let links = paint_into(hdc, rc.right, rc.bottom, scale, light, view.as_ref());
+                if let Some((view, page, scroll, light, scale)) =
+                    with(|t| (t.view.clone(), t.page.clone(), t.scroll, t.light, t.scale))
+                {
+                    let links = paint_into(hdc, rc.right, rc.bottom, scale, light, view.as_ref(), page.as_ref(), scroll);
                     with(|t| t.links = links);
                 }
                 EndPaint(hwnd, &ps);
@@ -914,7 +1072,26 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                 }
             }
             WM_KEYDOWN if wparam == 0x1B => {
-                hide_popup();
+                // Esc on a page goes back; on the main view it closes.
+                if with(|t| t.page.is_some()).unwrap_or(false) {
+                    run_action(Action::Back);
+                } else {
+                    hide_popup();
+                }
+                return 0;
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+                let moved = with(|t| {
+                    let step = (48.0 * t.scale).round() as i32;
+                    let next = (t.scroll - delta * step / 120).clamp(0, t.max_scroll);
+                    let moved = next != t.scroll;
+                    t.scroll = next;
+                    moved
+                });
+                if moved == Some(true) {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 return 0;
             }
             WM_SETCURSOR => {
@@ -925,7 +1102,9 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             }
             WM_LBUTTONUP => {
                 if let Some(action) = link_at(hwnd) {
-                    hide_popup();
+                    if !keeps_window(action) {
+                        hide_popup();
+                    }
                     run_action(action);
                 }
                 return 0;
@@ -1058,6 +1237,9 @@ pub fn init(owner: HWND) {
             focused: false,
             balloon_click: None,
             pending_balloon: None,
+            page: None,
+            scroll: 0,
+            max_scroll: 0,
         })
     });
     update_icon(true);

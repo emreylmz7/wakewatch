@@ -27,6 +27,10 @@ pub enum Action {
     ChargeFull,
     /// Which apps used the battery (asks for admin).
     BatteryApps,
+    /// Back from a page to the main view.
+    Back,
+    /// Open the page's text file.
+    OpenText,
 }
 
 impl Action {
@@ -38,6 +42,8 @@ impl Action {
             Action::StopAt80 => "Stop at 80%",
             Action::ChargeFull => "Charge to 100%",
             Action::BatteryApps => "What used the battery?",
+            Action::Back => "Back",
+            Action::OpenText => "Open as text",
         }
     }
 }
@@ -86,6 +92,102 @@ pub struct BatteryView {
     pub charge: Option<ChargeNote>,
     /// The top apps from the last "What used the battery?" check.
     pub apps: Option<String>,
+}
+
+/// A second page inside the window: a report shown in place of the main view.
+#[derive(Clone, Debug, Default)]
+pub struct Page {
+    pub title: String,
+    pub subtitle: String,
+    pub sections: Vec<Section>,
+    /// A short explanation at the bottom.
+    pub note: Option<String>,
+    /// The same report as a text file, for "Open as text".
+    pub file: Option<std::path::PathBuf>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Section {
+    pub head: String,
+    pub rows: Vec<PageRow>,
+    /// Shown when there are no rows.
+    pub empty: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PageRow {
+    pub label: String,
+    pub value: String,
+    pub sub: Option<String>,
+    pub flag: Option<Level>,
+}
+
+/// Every sleep Windows remembers, newest first, and any crash while asleep.
+pub fn history_page(h: &History) -> Page {
+    let mut sections = Vec::new();
+    if !h.crashes.is_empty() {
+        let rows = h
+            .crashes
+            .iter()
+            .rev()
+            .map(|c| PageRow {
+                label: time::local_short(c.at),
+                value: String::new(),
+                sub: Some(if c.bugcheck == 0 {
+                    "No blue screen: the power was lost while asleep.".to_owned()
+                } else {
+                    format!("Blue screen, code 0x{:X}.", c.bugcheck)
+                }),
+                flag: Some(Level::Bad),
+            })
+            .collect();
+        sections.push(Section { head: "Died in its sleep".into(), rows, empty: None });
+    }
+    let rows = h
+        .sessions
+        .iter()
+        .rev()
+        .take(150)
+        .map(|s| {
+            let depth = match s.depth {
+                crate::history::Depth::Sleep => "sleep",
+                crate::history::Depth::Hibernate => "hibernate",
+            };
+            let mut sub = vec![depth.to_owned()];
+            if let Some(r) = &s.reason {
+                sub.push(r.clone());
+            }
+            sub.push(format!("woke by {}", short_wake(&s.wake)));
+            sub.push(match &s.battery {
+                Some(b) if !b.on_battery => "plugged in".to_owned(),
+                Some(b) => format!("battery {:.0}% → {:.0}%", b.start_pct, b.end_pct),
+                None => "battery unknown".to_owned(),
+            });
+            let (flag, why) = match s.verdict() {
+                Verdict::Good => (None, None),
+                Verdict::Warn(t) => (Some(Level::Warn), Some(t)),
+                Verdict::Bad(t) => (Some(Level::Bad), Some(t)),
+            };
+            let mut sub = sub.join(" · ");
+            if let Some(w) = why {
+                sub = format!("{sub}\n{w}");
+            }
+            PageRow {
+                label: format!("{}   {} → {}", day(s.start), time::local_hm(s.start), time::local_hm(s.end)),
+                value: time::human_duration(s.duration()),
+                sub: Some(sub),
+                flag,
+            }
+        })
+        .collect();
+    sections.push(Section { head: "Sleeps, newest first".into(), rows, empty: Some("Windows has no sleep recorded yet.".into()) });
+    Page {
+        title: "Sleep history".into(),
+        subtitle: format!("{} sleeps from the Windows logs", h.sessions.len()),
+        sections,
+        note: Some("A dot marks a sleep worth a look: fast battery drain, or woken up on its own.".into()),
+        file: None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

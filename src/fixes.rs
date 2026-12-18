@@ -3,6 +3,7 @@
 //! these asks Windows for permission (the UAC prompt) and nothing more.
 
 use crate::history::History;
+use crate::view::{Level, Page, PageRow, Section};
 use crate::{paths, winutil};
 use std::fmt::Write;
 use std::path::PathBuf;
@@ -64,7 +65,12 @@ fn parse_requests(raw: &str) -> Vec<(String, String, String)> {
                 Some((_, rest)) => rest.trim(),
                 None => line,
             };
-            // Show "chrome.exe", not "\Device\HarddiskVolume3\...\chrome.exe".
+            // Show "chrome.exe", not "\Device\HarddiskVolume3\...\chrome.exe", and
+            // "Realtek High Definition Audio", not its "(HDAUDIO\...)" device path.
+            let who = match who.split_once(" (") {
+                Some((name, path)) if path.contains('\\') => name.trim(),
+                _ => who,
+            };
             let who = who.rsplit('\\').next().unwrap_or(who).to_owned();
             let why = match lines.peek() {
                 Some(next) if !next.is_empty() && !next.starts_with('[') && !next.ends_with(':') => {
@@ -90,9 +96,79 @@ fn section_meaning(s: &str) -> &'static str {
     }
 }
 
-/// Ask Windows what keeps the PC awake and what may wake it, and write a
-/// plain-English report. `None` when the user said no at the UAC prompt.
-pub fn why_awake(owner: HWND, history: Option<&History>) -> Option<PathBuf> {
+fn device_note(d: &str) -> &'static str {
+    if is_input_device(d) {
+        "A bump of the mouse in a bag can wake it."
+    } else if d.to_lowercase().contains("ethernet") || d.contains("GbE") || d.contains("Wi") {
+        "Network traffic can wake it, only with a cable plugged in."
+    } else {
+        ""
+    }
+}
+
+/// The same findings as a page in the window.
+pub fn awake_page(reqs: &[(String, String, String)], armed: &[String], timers: &[&str], file: Option<PathBuf>) -> Page {
+    let now = Section {
+        head: "Keeping it awake right now".into(),
+        rows: reqs
+            .iter()
+            .map(|(section, who, why)| PageRow {
+                label: who.clone(),
+                value: String::new(),
+                sub: Some(if why.is_empty() {
+                    capital(section_meaning(section))
+                } else {
+                    format!("{}: {why}", capital(section_meaning(section)))
+                }),
+                flag: Some(Level::Warn),
+            })
+            .collect(),
+        empty: Some("Nothing. Windows is free to sleep.".into()),
+    };
+    let devices = Section {
+        head: "May wake it from sleep".into(),
+        rows: armed
+            .iter()
+            .map(|d| PageRow {
+                label: d.clone(),
+                value: String::new(),
+                sub: Some(device_note(d)).filter(|n| !n.is_empty()).map(str::to_owned),
+                flag: None,
+            })
+            .collect(),
+        empty: Some("No devices.".into()),
+    };
+    let timer_rows = Section {
+        head: "Wake timers".into(),
+        // One line means "no wake timers" in the local language.
+        rows: if timers.len() <= 1 {
+            Vec::new()
+        } else {
+            timers.iter().map(|l| PageRow { label: (*l).to_owned(), ..Default::default() }).collect()
+        },
+        empty: Some("No program asked Windows to wake the PC later.".into()),
+    };
+    Page {
+        title: "Why won't it sleep?".into(),
+        subtitle: "What Windows says right now".into(),
+        sections: vec![now, devices, timer_rows],
+        note: (!reqs.is_empty()).then(|| {
+            "Common causes: a video or music tab, a call app, a game, or a file being shared. Closing it lets the PC sleep again."
+                .to_owned()
+        }),
+        file,
+    }
+}
+
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+/// Ask Windows what keeps the PC awake and what may wake it: a page for the
+/// window and the same as a text file. `None` when the user said no at the
+/// UAC prompt.
+pub fn why_awake(owner: HWND, history: Option<&History>) -> Option<(PathBuf, Page)> {
     let dir = paths::data_dir();
     let _ = std::fs::create_dir_all(&dir);
     let requests = dir.join("powercfg-requests.txt");
@@ -137,13 +213,7 @@ pub fn why_awake(owner: HWND, history: Option<&History>) -> Option<PathBuf> {
         let _ = writeln!(o, "   None.\n");
     } else {
         for d in &armed {
-            let note = if is_input_device(d) {
-                "a bump of the mouse in a bag can wake it"
-            } else if d.to_lowercase().contains("ethernet") || d.contains("GbE") || d.contains("Wi") {
-                "network traffic can wake it (only when a cable is plugged in)"
-            } else {
-                ""
-            };
+            let note = device_note(d);
             if note.is_empty() {
                 let _ = writeln!(o, "   - {d}");
             } else {
@@ -173,7 +243,9 @@ pub fn why_awake(owner: HWND, history: Option<&History>) -> Option<PathBuf> {
 
     let path = dir.join("why-awake.txt");
     std::fs::write(&path, o).ok()?;
-    Some(path)
+    let timer_lines: Vec<&str> = timer_raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let page = awake_page(&reqs, &armed, &timer_lines, Some(path.clone()));
+    Some((path, page))
 }
 
 #[cfg(test)]
@@ -187,7 +259,18 @@ mod tests {
         assert_eq!(r.len(), 2);
         assert_eq!(r[0], ("DISPLAY".into(), "chrome.exe".into(), "Video Wake Lock".into()));
         assert_eq!(r[1].0, "SYSTEM");
+        assert_eq!(r[1].1, "Realtek High Definition Audio");
         assert_eq!(r[1].2, "An audio stream is currently in use.");
+    }
+
+    #[test]
+    fn awake_page_reads_plainly() {
+        let reqs = parse_requests("DISPLAY:\r\n[PROCESS] C:\\x\\chrome.exe\r\nVideo Wake Lock\r\n");
+        let p = awake_page(&reqs, &["HID uyumlu fare (001)".into()], &["Etkin bekleme zamanlayıcısı yok."], None);
+        assert_eq!(p.sections[0].rows[0].label, "chrome.exe");
+        assert_eq!(p.sections[0].rows[0].sub.as_deref(), Some("Keeps the screen on: Video Wake Lock"));
+        assert!(p.sections[1].rows[0].sub.as_deref().unwrap().contains("mouse"));
+        assert!(p.sections[2].rows.is_empty());
     }
 
     #[test]

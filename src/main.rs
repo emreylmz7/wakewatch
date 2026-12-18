@@ -55,7 +55,7 @@ fn nights(n: usize) {
 }
 
 /// Not in the help: draws the tray window into a .bmp, to check its look.
-fn preview(path: &str, theme: Option<&str>, scale: Option<f32>) {
+fn preview(path: &str, theme: Option<&str>, scale: Option<f32>, page: Option<&str>) {
     use wakewatch::{fixes, history, time, ui, view, winutil};
     let h = history::load(400);
     let armed = !fixes::input_devices_armed().is_empty();
@@ -70,7 +70,14 @@ fn preview(path: &str, theme: Option<&str>, scale: Option<f32>) {
         Some("dark") => false,
         _ => winutil::light_theme(),
     };
-    match ui::render_to_file(Some(&v), light, scale.unwrap_or(1.0), std::path::Path::new(path)) {
+    // A page instead of the main view: history, apps (last check) or awake (asks Windows).
+    let page = match page {
+        Some("history") => Some(view::history_page(&h)),
+        Some("apps") => wakewatch::appenergy::last_summary().map(|s| wakewatch::appenergy::page(&s, Some("x".into()))),
+        Some("awake") => fixes::why_awake(std::ptr::null_mut(), Some(&h)).map(|(_, p)| p),
+        _ => None,
+    };
+    match ui::render_to_file(Some(&v), page.as_ref(), light, scale.unwrap_or(1.0), std::path::Path::new(path)) {
         Ok(()) => println!("{path}\ntooltip: {}", v.tooltip()),
         Err(e) => eprintln!("could not write {path}: {e}"),
     }
@@ -125,6 +132,7 @@ fn main() -> ExitCode {
             args.get(1).map(String::as_str).unwrap_or("wakewatch-preview.bmp"),
             args.get(2).map(String::as_str),
             args.get(3).and_then(|s| s.parse().ok()),
+            args.get(4).map(String::as_str),
         ),
         "nights" => nights(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(14)),
         "report" => match report::latest().and_then(|p| std::fs::read_to_string(p).ok()) {

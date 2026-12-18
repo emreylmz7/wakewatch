@@ -163,8 +163,9 @@ fn description(file: &str) -> Option<String> {
         for (lang, cp) in langs {
             let key = format!(r"\StringFileInfo\{lang:04x}{cp:04x}\FileDescription");
             if VerQueryValueW(data.as_ptr().cast(), winutil::wide(&key).as_ptr(), &mut ptr, &mut len) != 0 && len > 1 {
-                let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr as *const u16, len as usize - 1));
-                let s = s.trim().to_owned();
+                // Some programs report a wrong length: stop at the first NUL.
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr as *const u16, len as usize));
+                let s = s.split('\0').next().unwrap_or("").trim().to_owned();
                 if !s.is_empty() {
                     return Some(s);
                 }
@@ -238,11 +239,11 @@ pub fn report_from_file(path: &str) -> String {
 /// `Most battery use lately: Google Chrome 46%, Claude 10%.` from the last
 /// check, if it was in the last two weeks.
 pub fn summary_line(now: i64) -> Option<String> {
-    let (checked, apps) = last_summary()?;
-    if now - checked > 14 * 86_400 || apps.is_empty() {
+    let s = last_summary()?;
+    if now - s.checked > 14 * 86_400 || s.apps.is_empty() {
         return None;
     }
-    let list: Vec<String> = apps.iter().map(|(n, p)| format!("{n} {p:.0}%")).collect();
+    let list: Vec<String> = s.apps.iter().take(3).map(|(n, p, _)| format!("{n} {p:.0}%")).collect();
     Some(format!("Most battery use lately: {}.", list.join(", ")))
 }
 
@@ -250,18 +251,83 @@ fn summary_file() -> PathBuf {
     paths::data_dir().join("app-energy.txt")
 }
 
-/// The top apps from the last check: `(checked at, [(name, percent)])`.
-pub fn last_summary() -> Option<(i64, Vec<(String, f64)>)> {
-    let text = std::fs::read_to_string(summary_file()).ok()?;
-    let mut lines = text.lines();
-    let checked = lines.next()?.strip_prefix("checked=")?.parse().ok()?;
-    let apps = lines
-        .filter_map(|l| {
-            let (pct, name) = l.split_once('\t')?;
-            Some((name.to_owned(), pct.parse().ok()?))
+fn u_from(u: &Usage) -> &str {
+    &u.from
+}
+
+/// What the last check found.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Summary {
+    pub checked: i64,
+    pub from: String,
+    pub to: String,
+    /// `(name, percent, percent while in the background)`, biggest first.
+    pub apps: Vec<(String, f64, f64)>,
+}
+
+pub fn parse_summary(text: &str) -> Option<Summary> {
+    let mut s = Summary::default();
+    for l in text.lines() {
+        if let Some(v) = l.strip_prefix("checked=") {
+            s.checked = v.trim().parse().ok()?;
+        } else if let Some(v) = l.strip_prefix("from=") {
+            s.from = v.trim().to_owned();
+        } else if let Some(v) = l.strip_prefix("to=") {
+            s.to = v.trim().to_owned();
+        } else {
+            let parts: Vec<&str> = l.splitn(3, '\t').collect();
+            match parts[..] {
+                [pct, bg, name] => s.apps.push((name.to_owned(), pct.parse().ok()?, bg.parse().ok()?)),
+                [pct, name] => s.apps.push((name.to_owned(), pct.parse().ok()?, 0.0)),
+                _ => {}
+            }
+        }
+    }
+    (s.checked > 0).then_some(s)
+}
+
+pub fn last_summary() -> Option<Summary> {
+    parse_summary(&std::fs::read_to_string(summary_file()).ok()?)
+}
+
+/// The last check as a page in the window.
+pub fn page(s: &Summary, file: Option<PathBuf>) -> crate::view::Page {
+    use crate::view::{Level, Page, PageRow, Section};
+    let rows = s
+        .apps
+        .iter()
+        .filter(|a| a.1 >= 0.5)
+        .map(|(name, pct, bg)| {
+            let heavy_bg = *bg >= 1.0 && *bg >= pct / 2.0;
+            PageRow {
+                label: name.clone(),
+                value: format!("{pct:.0}%"),
+                sub: heavy_bg.then(|| format!("{bg:.0}% of it while in the background")),
+                flag: (heavy_bg && *bg >= 5.0).then_some(Level::Warn),
+            }
         })
         .collect();
-    Some((checked, apps))
+    let subtitle = if s.from.is_empty() {
+        "On battery, last few days".to_owned()
+    } else {
+        format!("On battery, {} to {}", day(&s.from), day(&s.to))
+    };
+    Page {
+        title: "What used the battery?".into(),
+        subtitle,
+        sections: vec![Section {
+            head: "Share of the energy apps used".into(),
+            rows,
+            empty: Some("Windows has no on-battery records for the last few days.".into()),
+        }],
+        note: Some(
+            "Windows' own estimate. The screen's energy counts for the app in front, so the apps you use most \
+             come first. Apps that use a lot in the background, or ones you did not expect, are worth closing. \
+             \"Windows\" is the system itself: services, antivirus, drivers."
+                .into(),
+        ),
+        file,
+    }
 }
 
 /// Turn an export into the report and the summary, both in `dir`, and
@@ -279,9 +345,9 @@ fn from_export(csv: &Path, dir: &Path) -> PathBuf {
     let rows = shares(&usage, nice_name);
     let path = dir.join("battery-apps.txt");
     let _ = std::fs::write(&path, report(&usage, &rows).replace('\n', "\r\n"));
-    let mut s = format!("checked={}\n", time::unix_now());
-    for (name, pct, _) in rows.iter().take(3) {
-        let _ = writeln!(s, "{pct:.1}\t{name}");
+    let mut s = format!("checked={}\nfrom={}\nto={}\n", time::unix_now(), u_from(&usage), usage.to);
+    for (name, pct, bg) in rows.iter().take(25) {
+        let _ = writeln!(s, "{pct:.2}\t{bg:.2}\t{name}");
     }
     let _ = std::fs::write(dir.join("app-energy.txt"), s);
     journal::write("app_energy", &[("apps", usage.apps.len().to_string()), ("bytes", raw.len().to_string())]);
@@ -352,6 +418,16 @@ EMI_RAPL_Package0_PKG, S-1, 2026-12-13T10:00:00.0000, TRUE, FALSE, TRUE, 9999
         assert!(r.contains(" 80%  chrome.exe\n"));
         assert!(r.contains("   5%  Windows   (5% while in the background)"));
         assert!(r.contains(" 15%  Claude\n"));
+    }
+
+    #[test]
+    fn summary_round_trip() {
+        let s = parse_summary("checked=5\nfrom=2026-12-11\nto=2026-12-18\n55.00\t3.00\tGoogle Chrome\n14.0\tClaude\n").unwrap();
+        assert_eq!(s.apps, [("Google Chrome".into(), 55.0, 3.0), ("Claude".into(), 14.0, 0.0)]);
+        let p = page(&s, None);
+        assert_eq!(p.subtitle, "On battery, 11 Dec to 18 Dec");
+        assert_eq!(p.sections[0].rows[0].value, "55%");
+        assert!(p.sections[0].rows[0].sub.is_none());
     }
 
     #[test]
