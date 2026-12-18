@@ -7,6 +7,7 @@
 //! end with a clean shutdown, Wakewatch writes a crash report.
 
 pub mod daemon;
+pub mod history;
 pub mod install;
 pub mod journal;
 pub mod paths;

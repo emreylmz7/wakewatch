@@ -78,6 +78,24 @@ pub fn local_string(ts: i64) -> String {
     format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}")
 }
 
+/// `Wed 17 Dec 23:03` in local time.
+pub fn local_short(ts: i64) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let local = ts + local_offset();
+    let (_, mo, d, h, mi, _) = split(local);
+    let weekday = DAYS[local.div_euclid(86_400).rem_euclid(7) as usize];
+    format!("{weekday} {d} {} {h:02}:{mi:02}", MONTHS[(mo - 1) as usize])
+}
+
+/// `07:16` in local time.
+pub fn local_hm(ts: i64) -> String {
+    let (_, _, _, h, mi, _) = split(ts + local_offset());
+    format!("{h:02}:{mi:02}")
+}
+
 /// `20261218-123005`, for file names.
 pub fn file_stamp(ts: i64) -> String {
     let (y, mo, d, h, mi, s) = split(ts + local_offset());
