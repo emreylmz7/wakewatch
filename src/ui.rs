@@ -33,6 +33,10 @@ pub const WM_TRAY: u32 = WM_APP + 1;
 pub const WM_DATA: u32 = WM_APP + 2;
 /// A slow action finished on its thread; the result waits in `JOB`.
 pub const WM_JOB: u32 = WM_APP + 3;
+/// `wakewatchd --notify-test`: show a sample notification.
+pub const WM_NOTIFY_TEST: u32 = WM_APP + 9;
+/// Who the notifications come from, for Windows.
+const APP_ID: &str = "Wakewatch.Recorder";
 pub const TIMER_REFRESH: usize = 2;
 pub const TIMER_AFTER_WAKE: usize = 3;
 const TIMER_RETRY_ICON: usize = 4;
@@ -236,10 +240,63 @@ fn balloon(title: &str, body: &str, click: Click) {
     };
     let mut d = base_data(owner);
     d.uFlags = NIF_INFO;
-    d.dwInfoFlags = NIIF_WARNING;
+    // Our own icon in the notification, not Windows' yellow warning sign.
+    let big = balloon_icon();
+    if big.is_null() {
+        d.dwInfoFlags = NIIF_INFO;
+    } else {
+        d.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
+        d.hBalloonIcon = big;
+    }
     copy_into(&mut d.szInfoTitle, title);
     copy_into(&mut d.szInfo, body);
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
+}
+
+fn icon_png(size: i32) -> &'static [u8] {
+    ICONS.iter().find(|(v, s, _)| *v == "icon" && *s == size).map(|i| i.2).unwrap_or(&[])
+}
+
+/// The large icon shown inside notifications (made once).
+fn balloon_icon() -> HICON {
+    static ICON: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    *ICON.get_or_init(|| {
+        let b = icon_png(48);
+        unsafe { CreateIconFromResourceEx(b.as_ptr(), b.len() as u32, 1, 0x0003_0000, 48, 48, LR_DEFAULTCOLOR) as isize }
+    }) as HICON
+}
+
+/// Tell Windows our name and icon, so notifications say "Wakewatch" with the
+/// violet icon instead of "wakewatchd.exe". Call before any window exists.
+pub fn register_app() {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+    let icon = paths::data_dir().join("wakewatch.png");
+    let _ = std::fs::create_dir_all(paths::data_dir());
+    if std::fs::read(&icon).ok().as_deref() != Some(icon_png(48)) {
+        let _ = std::fs::write(&icon, icon_png(48));
+    }
+    let key = wide(&format!(r"Software\Classes\AppUserModelId\{APP_ID}"));
+    for (name, value) in [("DisplayName", "Wakewatch".to_owned()), ("IconUri", icon.display().to_string())] {
+        let v = wide(&value);
+        unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                wide(name).as_ptr(),
+                REG_SZ,
+                v.as_ptr().cast(),
+                (v.len() * 2) as u32,
+            )
+        };
+    }
+    unsafe { SetCurrentProcessExplicitAppUserModelID(wide(APP_ID).as_ptr()) };
+}
+
+/// Remove what [`register_app`] wrote (on uninstall).
+pub fn unregister_app() {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
+    let key = wide(&format!(r"Software\Classes\AppUserModelId\{APP_ID}"));
+    unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr()) };
 }
 
 /// A notification that opens the window when clicked.
@@ -1506,6 +1563,10 @@ pub fn handle(owner: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
         }
         WM_JOB => {
             on_job();
+            Some(0)
+        }
+        WM_NOTIFY_TEST => {
+            notify("Wakewatch", tr!("Notifications look like this.", "Bildirimler böyle görünür."));
             Some(0)
         }
         WM_TIMER if wparam == TIMER_REFRESH => {

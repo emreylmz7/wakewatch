@@ -176,6 +176,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 /// Run until Windows shuts down or `wakewatch stop` closes us.
 /// Returns `false` when another recorder is already running.
+/// Ask the running recorder to show a sample notification.
+pub fn notify_test() -> i32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+    let hwnd = unsafe { FindWindowW(wide(WINDOW_CLASS).as_ptr(), std::ptr::null()) };
+    if hwnd.is_null() {
+        return 1;
+    }
+    unsafe { PostMessageW(hwnd, ui::WM_NOTIFY_TEST, 0, 0) };
+    0
+}
+
 pub fn run() -> bool {
     crate::lang::init();
     let mutex_name = wide(MUTEX_NAME);
@@ -188,6 +199,7 @@ pub fn run() -> bool {
 
     // Draw the tray icon and window sharply on high-DPI screens.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    ui::register_app();
 
     let boot = sys::boot_ts();
     let mut crash = None;

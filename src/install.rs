@@ -103,6 +103,7 @@ pub fn uninstall() -> io::Result<()> {
     }
     stop();
     let _ = reg(&["delete", RUN_KEY, "/v", RUN_VALUE, "/f"]);
+    crate::ui::unregister_app();
     let daemon = paths::install_dir().join(DAEMON_EXE);
     if daemon.exists() {
         fs::remove_file(daemon)?;
