@@ -215,6 +215,11 @@ fn balloon(title: &str, body: &str, click: Click) {
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
 }
 
+/// A notification that opens the window when clicked.
+pub fn notify(title: &str, body: &str) {
+    balloon(title, body, Click::OpenPopup);
+}
+
 /// Tell the user the recorder found a crash (called once at start).
 pub fn crash_found(summary: &str, report: PathBuf) {
     balloon("Your PC crashed", summary, Click::OpenFile(report));
@@ -273,7 +278,7 @@ fn sleep_warning(s: &history::Session) -> Option<(String, String)> {
 fn on_data() {
     let Some((h, armed)) = LOADED.lock().ok().and_then(|mut s| s.take()) else { return };
     let now = time::unix_now();
-    let v = view::build(&h, now, armed);
+    let v = view::build_with(&h, now, armed, &view::lid_guard_events());
     let newest = h.sessions.last().map(|s| s.end);
     let (seen, notified) = load_marks();
     // Announce the newest problem sleep we have not announced yet. On the
@@ -855,12 +860,17 @@ fn show_menu(owner: HWND, x: i32, y: i32) {
     const HISTORY: usize = 2;
     const FOLDER: usize = 3;
     const QUIT: usize = 4;
+    const LID_GUARD: usize = 5;
     let cmd = unsafe {
         let m = CreatePopupMenu();
         for (id, text) in [(OPEN, "Open Wakewatch"), (HISTORY, "Full sleep history"), (FOLDER, "Open data folder")] {
             let t = wide(text);
             AppendMenuW(m, MF_STRING, id, t.as_ptr());
         }
+        AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
+        let t = wide("Hibernate if awake with the lid closed");
+        let check = if crate::lidguard::enabled() { MF_CHECKED } else { MF_UNCHECKED };
+        AppendMenuW(m, MF_STRING | check, LID_GUARD, t.as_ptr());
         AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
         let t = wide("Quit Wakewatch");
         AppendMenuW(m, MF_STRING, QUIT, t.as_ptr());
@@ -874,6 +884,7 @@ fn show_menu(owner: HWND, x: i32, y: i32) {
         OPEN => show_popup(true),
         HISTORY => open_details(),
         FOLDER => winutil::open(&paths::data_dir().display().to_string()),
+        LID_GUARD => crate::lidguard::set_enabled(!crate::lidguard::enabled()),
         QUIT => unsafe {
             PostMessageW(owner, WM_CLOSE, 0, 0);
         },

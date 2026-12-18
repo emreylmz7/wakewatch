@@ -6,6 +6,8 @@
 - *Who woke it up at night?* The mouse, a USB device, the network card or a program's wake timer, with a one-click "Turn off".
 - *Why won't it sleep?* One click lists what keeps it awake right now and which devices may wake it.
 
+With the lid guard on, it also steps in when the laptop stays awake in the bag (see below).
+
 It reads what Windows already records (Power-Troubleshooter and Kernel-Power events, `powercfg /batteryreport`), so it shows the last weeks of history from the first minute. A small recorder also keeps its own journal and writes a plain-language report when the PC dies in its sleep.
 
 About 2 MB of RAM and two ~500 KB programs. No admin rights to run, no installer, no network. The one-click fixes ask Windows for permission (UAC) each time.
@@ -40,6 +42,16 @@ Battery health 60%                  Why won't it sleep?
 ```
 
 It follows the Windows light or dark theme. After a sleep that went wrong (fast battery drain, or woken by a device), a short Windows notification says so.
+
+## Lid guard
+
+On battery with the lid closed, a laptop should not be awake. When it is (it never went to sleep, or something woke it in the bag), Wakewatch hibernates it:
+
+- after 2 minutes awake with the lid closed, or 5 minutes if the lid is set to "Do nothing";
+- with wake-up events off for that hibernate, so a bump of the mouse cannot wake it again (your normal wake settings do not change);
+- only on battery: plugged in, a closed lid with an external screen is normal.
+
+When you open the lid you get a short notice, and the window lists it under "Needs attention". Turn it off from the tray menu ("Hibernate if awake with the lid closed"). It uses `SetSuspendState`, which needs no admin rights.
 
 ## Crash reports
 

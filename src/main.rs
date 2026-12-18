@@ -25,6 +25,17 @@ fn status() {
     println!("Wakewatch {}", wakewatch::VERSION);
     println!("Recorder:  {}", if running { "running" } else { "not running (try: wakewatch start)" });
     println!("Journal:   {}", paths::journal().display());
+    let lid = match wakewatch::lidguard::lid_action() {
+        wakewatch::lidguard::LidAction::DoNothing => "do nothing",
+        wakewatch::lidguard::LidAction::Sleep => "sleep",
+        wakewatch::lidguard::LidAction::Hibernate => "hibernate",
+        wakewatch::lidguard::LidAction::ShutDown => "shut down",
+        wakewatch::lidguard::LidAction::Unknown => "unknown",
+    };
+    println!(
+        "Lid guard: {} (closing the lid on battery is set to: {lid})",
+        if wakewatch::lidguard::enabled() { "on - hibernates the PC if it stays awake with the lid closed on battery" } else { "off" }
+    );
     match report::latest() {
         Some(p) => println!("Last crash report: {}", p.display()),
         None => println!("Last crash report: none - no crash seen yet"),

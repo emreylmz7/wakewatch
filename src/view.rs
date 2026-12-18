@@ -135,7 +135,21 @@ fn join_dates(ts: &[i64]) -> String {
 }
 
 /// `usb_wake_armed`: a mouse or keyboard may still wake the PC.
+/// Times the lid guard hibernated the PC: `(when, minutes it was awake)`,
+/// read from our own journal.
+pub fn lid_guard_events() -> Vec<(i64, i64)> {
+    crate::journal::tail(3000)
+        .iter()
+        .filter(|l| crate::journal::field(l, "kind").as_deref() == Some("lid_guard"))
+        .filter_map(|l| Some((crate::journal::field_i64(l, "ts")?, crate::journal::field_i64(l, "awake_min").unwrap_or(1))))
+        .collect()
+}
+
 pub fn build(h: &History, now: i64, usb_wake_armed: bool) -> View {
+    build_with(h, now, usb_wake_armed, &[])
+}
+
+pub fn build_with(h: &History, now: i64, usb_wake_armed: bool, guards: &[(i64, i64)]) -> View {
     let since = now - WINDOW_DAYS * 86_400;
     let recent: Vec<&Session> = h.sessions.iter().filter(|s| s.end >= since).collect();
     let mut issues = Vec::new();
@@ -176,6 +190,26 @@ pub fn build(h: &History, now: i64, usb_wake_armed: bool) -> View {
             ),
             action: Action::Details,
             at: hot.iter().map(|s| s.end).max().unwrap_or(worst.end),
+        });
+    }
+
+    let guards: Vec<&(i64, i64)> = guards.iter().filter(|(t, _)| *t >= since).collect();
+    if let Some((last, minutes)) = guards.last() {
+        let when = format!("{} {}", day_month(*last), time::local_hm(*last));
+        let body = if guards.len() == 1 {
+            format!("On battery, it stayed awake {minutes} min with the lid closed ({when}). Wakewatch hibernated it.")
+        } else {
+            format!(
+                "On battery, it stayed awake with the lid closed {}. Last: {when}, {minutes} min. Wakewatch hibernated it each time.",
+                count_word(guards.len())
+            )
+        };
+        issues.push(Issue {
+            level: Level::Warn,
+            title: "Awake with the lid closed".into(),
+            body,
+            action: Action::Details,
+            at: *last,
         });
     }
 
@@ -307,6 +341,15 @@ mod tests {
         assert!(v.tooltip().contains("−2%"));
         assert!(v.has_new(now - 6 * 86_400));
         assert!(!v.has_new(now));
+    }
+
+    #[test]
+    fn shows_lid_guard() {
+        let now = 1_800_000_000;
+        let v = build_with(&History::default(), now, false, &[(now - 3600, 6), (now - 40 * 86_400, 3)]);
+        assert_eq!(v.issues.len(), 1);
+        assert_eq!(v.issues[0].title, "Awake with the lid closed");
+        assert!(v.issues[0].body.contains("6 min"));
     }
 
     #[test]

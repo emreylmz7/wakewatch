@@ -4,7 +4,7 @@
 //! windows, so we create one and never show it.
 
 use crate::report::{self, Previous};
-use crate::{journal, sys, time, ui};
+use crate::{journal, lidguard, sys, time, ui};
 use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -29,6 +29,7 @@ const WM_POWERBROADCAST: u32 = 0x0218;
 const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
 const PBT_APMSUSPEND: usize = 0x0004;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+const PBT_POWERSETTINGCHANGE: usize = 0x8013;
 const ENDSESSION_LOGOFF: isize = 0x8000_0000;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
@@ -114,10 +115,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
     match msg {
         WM_TIMER if wparam == TIMER_SAMPLE => sample("sample", Vec::new()),
+        WM_TIMER if wparam == lidguard::TIMER_LID => lidguard::tick(hwnd),
         WM_POWERBROADCAST => match wparam {
-            PBT_APMSUSPEND => on_suspend(),
+            PBT_APMSUSPEND => {
+                lidguard::on_suspend();
+                on_suspend();
+            }
+            PBT_POWERSETTINGCHANGE => {
+                if lidguard::on_setting_change(hwnd, lparam) == Some(true) {
+                    if let Some((_, minutes)) = lidguard::take_report() {
+                        ui::notify(
+                            "Hibernated in the bag",
+                            &format!(
+                                "With the lid closed and on battery, your PC stayed awake for {minutes} min. Wakewatch hibernated it to save the battery."
+                            ),
+                        );
+                        ui::refresh();
+                    }
+                }
+                return 1;
+            }
             PBT_APMRESUMEAUTOMATIC => {
                 on_resume();
+                lidguard::on_resume(hwnd);
                 ui::after_wake(hwnd);
             }
             PBT_APMPOWERSTATUSCHANGE => {
@@ -220,6 +240,7 @@ pub fn run() -> bool {
         }
         SetTimer(hwnd, TIMER_SAMPLE, SAMPLE_MS, None);
         ui::init(hwnd);
+        lidguard::register(hwnd);
         if let Some((summary, report)) = crash {
             ui::crash_found(&summary, report);
         }
