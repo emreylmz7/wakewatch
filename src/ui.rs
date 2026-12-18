@@ -27,6 +27,8 @@ use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFEC
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use crate::{tr, trf};
+
 pub const WM_TRAY: u32 = WM_APP + 1;
 pub const WM_DATA: u32 = WM_APP + 2;
 /// A slow action finished on its thread; the result waits in `JOB`.
@@ -171,7 +173,7 @@ fn update_icon(add: bool) {
         let (seen, _) = load_marks();
         let tip = match &t.view {
             Some(v) => v.tooltip(),
-            None => "Wakewatch: reading sleep history…".to_owned(),
+            None => tr!("Wakewatch: reading sleep history…", "Wakewatch: uyku geçmişi okunuyor…").to_owned(),
         };
         let dot = t.view.as_ref().is_some_and(|v| v.has_new(seen));
         (t.owner, winutil::light_theme(), tip, dot, t.icon)
@@ -242,7 +244,7 @@ pub fn notify(title: &str, body: &str) {
 
 /// Tell the user the recorder found a crash (called once at start).
 pub fn crash_found(summary: &str, report: PathBuf) {
-    balloon("Your PC crashed", summary, Click::OpenFile(report));
+    balloon(tr!("Your PC crashed", "Bilgisayarın çöktü"), summary, Click::OpenFile(report));
 }
 
 // ---------------------------------------------------------------- data
@@ -274,9 +276,10 @@ fn sleep_warning(s: &history::Session) -> Option<(String, String)> {
         if !matches!(s.verdict(), Verdict::Good) && !s.wake.is_unattended() {
             let _ = rate;
             return Some((
-                "Battery drained while asleep".into(),
-                format!(
+                view::drained_title().into(),
+                trf!(
                     "Lost {:.0}% in {} ({} → {}). It was probably awake, not sleeping.",
+                    "{1} içinde %{0:.0} gitti ({2} → {3}). Büyük ihtimalle uyumadı, uyanık kaldı.",
                     b.start_pct - b.end_pct,
                     time::human_duration(s.duration()),
                     time::local_hm(s.start),
@@ -287,10 +290,11 @@ fn sleep_warning(s: &history::Session) -> Option<(String, String)> {
     }
     if s.wake.is_unattended() {
         let who = match &s.wake {
-            Wake::Device(t) if t.contains("USB") => "The mouse or keyboard".to_owned(),
-            other => other.label(),
+            Wake::Device(t) if t.contains("USB") => view::mouse_or_keyboard().to_owned(),
+            other => view::capital(&other.label()),
         };
-        return Some(("Woken up on its own".into(), format!("{who} woke the PC at {}.", time::local_hm(s.end))));
+        let body = trf!("{who} woke the PC at {}.", "{who} bilgisayarı uyandırdı (saat {}).", time::local_hm(s.end));
+        return Some((view::woken_title().into(), body));
     }
     None
 }
@@ -336,11 +340,18 @@ fn on_data() {
 fn write_history() -> Option<PathBuf> {
     let text = with(|t| t.history.as_ref().map(|h| history::text(h, 300))).flatten()?;
     let path = paths::data_dir().join("sleep-history.txt");
-    let header = "SLEEP HISTORY (from Windows logs, newest last)\n\
+    let header = tr!(
+        "SLEEP HISTORY (from Windows logs, newest last)\n\
         ==============================================\n\
         !  = needs a look,  !! = a real problem\n\
         why  = what sent it to sleep, woke = what woke it up\n\
-        %/h  = battery lost per hour while asleep on battery\n\n";
+        %/h  = battery lost per hour while asleep on battery\n\n",
+        "UYKU GEÇMİŞİ (Windows kayıtlarından, en yenisi sonda)\n\
+        =====================================================\n\
+        !  = bakmaya değer,  !! = gerçek sorun\n\
+        neden = uykuya ne gönderdi, uyandıran = ne uyandırdı\n\
+        %/sa  = pildeyken uykuda saatte giden pil\n\n"
+    );
     std::fs::write(&path, format!("{header}{text}")).ok()?;
     Some(path)
 }
@@ -371,14 +382,19 @@ fn run_action(action: Action) {
         Action::TurnOffUsbWake => {
             if let Some(changed) = fixes::turn_off_input_wake(owner) {
                 let body = if changed.is_empty() {
-                    "Nothing changed. Windows may have refused; try again.".to_owned()
+                    tr!(
+                        "Nothing changed. Windows may have refused; try again.",
+                        "Hiçbir şey değişmedi. Windows reddetmiş olabilir; yeniden dene."
+                    )
+                    .to_owned()
                 } else {
-                    format!(
+                    trf!(
                         "{} can no longer wake the PC. The lid and the power button still do.",
+                        "{} artık bilgisayarı uyandıramaz. Kapak ve güç düğmesi yine uyandırır.",
                         changed.join(", ")
                     )
                 };
-                balloon("USB wake-ups turned off", &body, Click::OpenPopup);
+                balloon(tr!("USB wake-ups turned off", "USB uyandırmaları kapandı"), &body, Click::OpenPopup);
                 refresh();
             }
         }
@@ -398,13 +414,13 @@ fn run_action(action: Action) {
                 .flatten()
                 .map(|s| {
                     let mut p = crate::appenergy::page(&s, None);
-                    p.subtitle = format!("{} · updating…", p.subtitle);
+                    p.subtitle = trf!("{} · updating…", "{} · güncelleniyor…", p.subtitle);
                     p
                 });
             show_page(cached.unwrap_or_else(|| Page {
                 title: action.page_title().to_owned(),
-                subtitle: "Asking Windows…".into(),
-                note: Some("This takes a few seconds.".into()),
+                subtitle: tr!("Asking Windows…", "Windows'a soruluyor…").into(),
+                note: Some(tr!("This takes a few seconds.", "Birkaç saniye sürer.").into()),
                 ..Default::default()
             }));
             with(|t| t.waiting = Some(action));
@@ -481,13 +497,20 @@ fn on_job() {
         JobResult::Charge(limit, r) => {
             match r {
                 Ok(_) if limit.is_some() => balloon(
-                    "Charging stops at 80%",
-                    "While plugged in, the battery now stops at 80%, which slows wear. Before a long trip, choose Charge to 100%.",
+                    tr!("Charging stops at 80%", "Şarj %80'de duracak"),
+                    tr!(
+                        "While plugged in, the battery now stops at 80%, which slows wear. Before a long trip, choose Charge to 100%.",
+                        "Prizdeyken pil artık %80'de duruyor; bu yıpranmayı yavaşlatır. Uzun yoldan önce \"%100'e kadar şarj et\"i seç."
+                    ),
                     Click::OpenPopup,
                 ),
-                Ok(_) => balloon("Charging to 100%", "The battery charges fully again.", Click::OpenPopup),
+                Ok(_) => balloon(
+                    tr!("Charging to 100%", "%100'e kadar şarj"),
+                    tr!("The battery charges fully again.", "Pil yeniden tam doluyor."),
+                    Click::OpenPopup,
+                ),
                 Err(None) => return,
-                Err(Some(e)) => balloon("Couldn't change the charge limit", &e, Click::OpenPopup),
+                Err(Some(e)) => balloon(tr!("Couldn't change the charge limit", "Şarj sınırı değiştirilemedi"), &e, Click::OpenPopup),
             }
             refresh();
         }
@@ -829,11 +852,12 @@ fn layout_main(c: &mut Canvas, v: Option<&View>) -> i32 {
     let mut y = c.px(14.0);
 
     let r = c.text(pad, y, inner, "Wakewatch", Font::Title, pal.text, Align::Left, false);
-    c.text(pad, y + c.px(2.0), inner, &format!("last {} days", view::WINDOW_DAYS), Font::Small, pal.faint, Align::Right, false);
+    let days = view::WINDOW_DAYS;
+    c.text(pad, y + c.px(2.0), inner, &trf!("last {days} days", "son {days} gün"), Font::Small, pal.faint, Align::Right, false);
     y = r.bottom + c.px(4.0);
 
     let (status, color) = match v {
-        None => ("Reading Windows sleep records…".to_owned(), pal.faint),
+        None => (tr!("Reading Windows sleep records…", "Windows uyku kayıtları okunuyor…").to_owned(), pal.faint),
         Some(v) if v.issues.is_empty() => (v.status(), pal.good),
         Some(v) if v.issues.iter().any(|i| i.level == Level::Bad) => (v.status(), pal.bad),
         Some(v) => (v.status(), pal.warn),
@@ -846,15 +870,15 @@ fn layout_main(c: &mut Canvas, v: Option<&View>) -> i32 {
     // Last sleep
     c.line(0, w, y);
     y += c.px(12.0);
-    y = c.text(pad, y, inner, "Last sleep", Font::Head, pal.muted, Align::Left, false).bottom + c.px(2.0);
+    y = c.text(pad, y, inner, tr!("Last sleep", "Son uyku"), Font::Head, pal.muted, Align::Left, false).bottom + c.px(2.0);
     match &v.last {
         None => {
-            y = c.text(pad, y, inner, "Windows has no sleep recorded yet.", Font::Body, pal.muted, Align::Left, true).bottom;
+            y = c.text(pad, y, inner, view::no_sleep_yet(), Font::Body, pal.muted, Align::Left, true).bottom;
         }
         Some(l) => {
             y = c.text(pad, y, inner, &l.duration, Font::Big, pal.text, Align::Left, false).bottom;
             y = c.text(pad, y, inner, &l.when, Font::Small, pal.muted, Align::Left, true).bottom + c.px(8.0);
-            for (k, val) in [("Battery", &l.battery), ("Woke by", &l.woke)] {
+            for (k, val) in [(tr!("Battery", "Pil"), &l.battery), (tr!("Woke by", "Uyandıran"), &l.woke)] {
                 let r = c.text(pad, y, inner, k, Font::Body, pal.muted, Align::Left, false);
                 c.text(pad, y, inner, val, Font::Body, pal.text, Align::Right, false);
                 y = r.bottom + c.px(4.0);
@@ -867,7 +891,7 @@ fn layout_main(c: &mut Canvas, v: Option<&View>) -> i32 {
     if !v.issues.is_empty() {
         c.line(0, w, y);
         y += c.px(12.0);
-        y = c.text(pad, y, inner, "Needs attention", Font::Head, pal.muted, Align::Left, false).bottom;
+        y = c.text(pad, y, inner, tr!("Needs attention", "Bakılması gereken"), Font::Head, pal.muted, Align::Left, false).bottom;
         let tx = pad + c.px(14.0);
         for (i, issue) in v.issues.iter().enumerate() {
             if i > 0 {
@@ -890,7 +914,7 @@ fn layout_main(c: &mut Canvas, v: Option<&View>) -> i32 {
     if !v.rows.is_empty() {
         c.line(0, w, y);
         y += c.px(12.0);
-        y = c.text(pad, y, inner, "Recent sleeps", Font::Head, pal.muted, Align::Left, false).bottom + c.px(4.0);
+        y = c.text(pad, y, inner, tr!("Recent sleeps", "Son uykular"), Font::Head, pal.muted, Align::Left, false).bottom + c.px(4.0);
         for row in &v.rows {
             let r = c.text(pad + c.px(14.0), y, c.px(80.0), &row.day, Font::Small, pal.text, Align::Left, false);
             if row.flagged {
@@ -908,8 +932,9 @@ fn layout_main(c: &mut Canvas, v: Option<&View>) -> i32 {
     if let Some(b) = &v.battery {
         c.line(0, w, y);
         y += c.px(12.0);
-        y = c.text(pad, y, inner, "Battery", Font::Head, pal.muted, Align::Left, false).bottom + c.px(2.0);
-        let r = c.text(pad, y, inner, &format!("{:.0}% of its original capacity", b.health), Font::Body, pal.text, Align::Left, false);
+        y = c.text(pad, y, inner, tr!("Battery", "Pil"), Font::Head, pal.muted, Align::Left, false).bottom + c.px(2.0);
+        let health = trf!("{:.0}% of its original capacity", "Kapasitesi yeninin %{:.0} kadarı", b.health);
+        let r = c.text(pad, y, inner, &health, Font::Body, pal.text, Align::Left, false);
         if let Some(ch) = &b.change {
             c.text(pad, y + c.px(1.0), inner, ch, Font::Small, pal.muted, Align::Right, false);
         }
@@ -919,7 +944,7 @@ fn layout_main(c: &mut Canvas, v: Option<&View>) -> i32 {
             chart(c, pad, y, inner, ch, &b.points);
             y += ch + c.px(3.0);
             let r = c.text(pad, y, inner, &b.from, Font::Small, pal.faint, Align::Left, false);
-            c.text(pad, y, inner, "now", Font::Small, pal.faint, Align::Right, false);
+            c.text(pad, y, inner, tr!("now", "şimdi"), Font::Small, pal.faint, Align::Right, false);
             y = r.bottom + c.px(4.0);
         }
         if let Some(rt) = &b.runtime {
@@ -1235,27 +1260,47 @@ fn show_menu(owner: HWND, x: i32, y: i32) {
     const LID_GUARD: usize = 5;
     const CHARGE: usize = 6;
     const HELPER: usize = 7;
+    const LANG_AUTO: usize = 8;
+    const LANG_EN: usize = 9;
+    const LANG_TR: usize = 10;
+    use crate::lang::Choice;
     let helper_on = crate::helper::installed();
     let charge = crate::charge::state();
     let cmd = unsafe {
         let m = CreatePopupMenu();
-        for (id, text) in [(OPEN, "Open Wakewatch"), (HISTORY, "Full sleep history"), (FOLDER, "Open data folder")] {
+        for (id, text) in [
+            (OPEN, tr!("Open Wakewatch", "Wakewatch'ı aç")),
+            (HISTORY, tr!("Full sleep history", "Tüm uyku geçmişi")),
+            (FOLDER, tr!("Open data folder", "Veri klasörünü aç")),
+        ] {
             let t = wide(text);
             AppendMenuW(m, MF_STRING, id, t.as_ptr());
         }
         AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
-        let t = wide("Hibernate if awake with the lid closed");
+        let t = wide(tr!("Hibernate if awake with the lid closed", "Kapak kapalıyken uyanıksa hazırda beklet"));
         let check = if crate::lidguard::enabled() { MF_CHECKED } else { MF_UNCHECKED };
         AppendMenuW(m, MF_STRING | check, LID_GUARD, t.as_ptr());
         if charge != crate::charge::State::Unsupported {
-            let t = wide("Stop charging at 80%");
+            let t = wide(tr!("Stop charging at 80%", "Şarjı %80'de durdur"));
             let check = if matches!(charge, crate::charge::State::Limited(_)) { MF_CHECKED } else { MF_UNCHECKED };
             AppendMenuW(m, MF_STRING | check, CHARGE, t.as_ptr());
         }
-        let t = wide("Don't ask for admin every time");
+        let t = wide(tr!("Don't ask for admin every time", "Her seferinde yönetici izni sorma"));
         AppendMenuW(m, MF_STRING | if helper_on { MF_CHECKED } else { MF_UNCHECKED }, HELPER, t.as_ptr());
+        let sub = CreatePopupMenu();
+        let now = crate::lang::choice();
+        for (id, c, text) in [
+            (LANG_AUTO, Choice::Auto, tr!("Same as Windows", "Windows ile aynı")),
+            (LANG_EN, Choice::English, "English"),
+            (LANG_TR, Choice::Turkish, "Türkçe"),
+        ] {
+            let t = wide(text);
+            AppendMenuW(sub, MF_STRING | if now == c { MF_CHECKED } else { MF_UNCHECKED }, id, t.as_ptr());
+        }
+        let t = wide(tr!("Language", "Dil"));
+        AppendMenuW(m, MF_POPUP, sub as usize, t.as_ptr());
         AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
-        let t = wide("Quit Wakewatch");
+        let t = wide(tr!("Quit Wakewatch", "Wakewatch'tan çık"));
         AppendMenuW(m, MF_STRING, QUIT, t.as_ptr());
         SetForegroundWindow(owner);
         let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, x, y, 0, owner, std::ptr::null());
@@ -1275,14 +1320,34 @@ fn show_menu(owner: HWND, x: i32, y: i32) {
         }),
         HELPER => match crate::helper::set_up(owner, !helper_on) {
             Some(true) if !helper_on => balloon(
-                "No more admin prompts",
-                "The charge limit, What used the battery? and Why won't it sleep? now run without asking.",
+                tr!("No more admin prompts", "Artık yönetici izni sorulmayacak"),
+                tr!(
+                    "The charge limit, What used the battery? and Why won't it sleep? now run without asking.",
+                    "Şarj sınırı, \"Pili ne tüketti?\" ve \"Neden uyumuyor?\" artık izin sormadan çalışır."
+                ),
                 Click::OpenPopup,
             ),
-            Some(true) => balloon("Helper removed", "Those actions will ask for admin again.", Click::OpenPopup),
-            Some(false) => balloon("Couldn't set up the helper", "Nothing changed. Details are in the journal.", Click::OpenPopup),
+            Some(true) => balloon(
+                tr!("Helper removed", "Yardımcı kaldırıldı"),
+                tr!("Those actions will ask for admin again.", "Bu işler yine yönetici izni isteyecek."),
+                Click::OpenPopup,
+            ),
+            Some(false) => balloon(
+                tr!("Couldn't set up the helper", "Yardımcı kurulamadı"),
+                tr!("Nothing changed. Details are in the journal.", "Hiçbir şey değişmedi. Ayrıntılar günlükte."),
+                Click::OpenPopup,
+            ),
             None => {}
         },
+        LANG_AUTO | LANG_EN | LANG_TR => {
+            crate::lang::set_choice(match cmd {
+                LANG_EN => Choice::English,
+                LANG_TR => Choice::Turkish,
+                _ => Choice::Auto,
+            });
+            // The history holds words in the old language: read it again.
+            refresh();
+        }
         QUIT => unsafe {
             PostMessageW(owner, WM_CLOSE, 0, 0);
         },

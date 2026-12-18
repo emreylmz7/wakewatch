@@ -82,6 +82,10 @@ On battery with the lid closed, a laptop should not be awake. When it is (it nev
 
 When you open the lid you get a short notice, and the window lists it under "Needs attention". Turn it off from the tray menu ("Hibernate if awake with the lid closed"). It uses `SetSuspendState`, which needs no admin rights.
 
+## Language
+
+The window, the tray menu, the notifications and the reports speak English or Turkish. Wakewatch follows the Windows display language; right-click the tray icon and choose **Language** to pick one yourself. The command line stays English.
+
 ## Crash reports
 
 ```

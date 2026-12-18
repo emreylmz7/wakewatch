@@ -18,6 +18,15 @@ pub enum Depth {
     Hibernate,
 }
 
+impl Depth {
+    pub fn word(&self) -> &'static str {
+        match self {
+            Depth::Sleep => crate::tr!("sleep", "uyku"),
+            Depth::Hibernate => crate::tr!("hibernate", "hazırda bekletme"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Wake {
     Unknown,
@@ -32,13 +41,13 @@ pub enum Wake {
 impl Wake {
     pub fn label(&self) -> String {
         match self {
-            Wake::Unknown => "not recorded (usually the lid or a key)".into(),
-            Wake::PowerButton => "power button".into(),
-            Wake::Device(name) => format!("device: {name}"),
-            Wake::Timer(owner) if owner.is_empty() => "a wake timer".into(),
-            Wake::Timer(owner) => format!("wake timer: {owner}"),
-            Wake::SleepToHibernate => "Windows switched sleep to hibernate".into(),
-            Wake::Other(n) => format!("other (type {n})"),
+            Wake::Unknown => crate::tr!("not recorded (usually the lid or a key)", "kayıtlı değil (genelde kapak ya da bir tuş)").into(),
+            Wake::PowerButton => crate::tr!("power button", "güç düğmesi").into(),
+            Wake::Device(name) => crate::trf!("device: {name}", "aygıt: {name}"),
+            Wake::Timer(owner) if owner.is_empty() => crate::tr!("a wake timer", "bir uyandırma zamanlayıcısı").into(),
+            Wake::Timer(owner) => crate::trf!("wake timer: {owner}", "uyandırma zamanlayıcısı: {owner}"),
+            Wake::SleepToHibernate => crate::tr!("Windows switched sleep to hibernate", "Windows uykuyu hazırda bekletmeye çevirdi").into(),
+            Wake::Other(n) => crate::trf!("other (type {n})", "diğer (tür {n})"),
         }
     }
 
@@ -83,17 +92,19 @@ impl Session {
                 Depth::Sleep => (2.0, 6.0),
                 Depth::Hibernate => (0.5, 2.0),
             };
+            let r = crate::lang::dec1(rate);
             if rate >= bad {
-                return Verdict::Bad(format!(
-                    "lost {rate:.1}% per hour - it was probably awake, not sleeping"
+                return Verdict::Bad(crate::trf!(
+                    "lost {r}% per hour - it was probably awake, not sleeping",
+                    "saatte %{r} gitti - büyük ihtimalle uyumadı, uyanıktı"
                 ));
             }
             if rate >= warn {
-                return Verdict::Warn(format!("lost {rate:.1}% per hour - more than normal"));
+                return Verdict::Warn(crate::trf!("lost {r}% per hour - more than normal", "saatte %{r} gitti - normalden fazla"));
             }
         }
         if self.wake.is_unattended() {
-            return Verdict::Warn(format!("woken by {}", self.wake.label()));
+            return Verdict::Warn(crate::trf!("woken by {}", "uyandıran: {}", self.wake.label()));
         }
         Verdict::Good
     }
@@ -187,13 +198,13 @@ fn wake_of(xml: &str) -> Wake {
     }
 }
 
-fn reason_label(code: i64) -> String {
+pub(crate) fn reason_label(code: i64) -> String {
     match code {
-        0 => "lid or power button".into(),
-        4 => "Start menu or an app".into(),
-        6 => "sleep turned into hibernate".into(),
-        7 => "left idle".into(),
-        n => format!("other (code {n})"),
+        0 => crate::tr!("lid or power button", "kapak ya da güç düğmesi").into(),
+        4 => crate::tr!("Start menu or an app", "Başlat menüsü ya da bir uygulama").into(),
+        6 => crate::tr!("sleep turned into hibernate", "uyku hazırda bekletmeye döndü").into(),
+        7 => crate::tr!("left idle", "boşta bırakıldı").into(),
+        n => crate::trf!("other (code {n})", "diğer (kod {n})"),
     }
 }
 
@@ -430,7 +441,11 @@ pub fn text(h: &History, n: usize) -> String {
     use std::fmt::Write;
     let mut out = String::new();
     if h.sessions.is_empty() {
-        return "Windows has no sleep or hibernate records yet.\n".into();
+        return crate::tr!(
+            "Windows has no sleep or hibernate records yet.\n",
+            "Windows'ta henüz uyku ya da hazırda bekletme kaydı yok.\n"
+        )
+        .into();
     }
     let skip = h.sessions.len().saturating_sub(n);
     for s in &h.sessions[skip..] {
@@ -439,18 +454,15 @@ pub fn text(h: &History, n: usize) -> String {
             Verdict::Warn(_) => "! ",
             Verdict::Bad(_) => "!!",
         };
-        let depth = match s.depth {
-            Depth::Sleep => "sleep",
-            Depth::Hibernate => "hibernate",
-        };
+        let depth = s.depth.word();
         let battery = match &s.battery {
             Some(b) => format!(
-                "{:>3.0}% -> {:>3.0}%{}",
-                b.start_pct,
-                b.end_pct,
-                if b.on_battery { "" } else { " (plugged in)" }
+                "{:>4} -> {:>4}{}",
+                crate::lang::pct(b.start_pct),
+                crate::lang::pct(b.end_pct),
+                if b.on_battery { String::new() } else { format!(" ({})", crate::view::plugged_in()) }
             ),
-            None => "battery: -".into(),
+            None => crate::tr!("battery: -", "pil: -").into(),
         };
         let _ = writeln!(out, 
             "{mark} {} -> {}  {:>9}  {:<9}  {}",
@@ -460,14 +472,15 @@ pub fn text(h: &History, n: usize) -> String {
             depth,
             battery
         );
-        let mut notes = vec![format!("why: {}", s.reason.as_deref().unwrap_or("-"))];
-        notes.push(format!("woke: {}", s.wake.label()));
+        let mut notes = vec![crate::trf!("why: {}", "neden: {}", s.reason.as_deref().unwrap_or("-"))];
+        notes.push(crate::trf!("woke: {}", "uyandıran: {}", s.wake.label()));
         if let Some(rate) = s.drain_per_hour() {
-            notes.push(format!("{rate:.1}%/h"));
+            let r = crate::lang::dec1(rate);
+            notes.push(crate::trf!("{r}%/h", "%{r}/sa"));
         }
         if let Verdict::Warn(t) | Verdict::Bad(t) = s.verdict() {
             // "woken by ..." would repeat the "woke:" note above.
-            if !t.starts_with("woken by") {
+            if !t.starts_with(crate::tr!("woken by", "uyandıran")) {
                 notes.push(t);
             }
         }
@@ -476,20 +489,40 @@ pub fn text(h: &History, n: usize) -> String {
     let first = h.sessions[skip].start;
     let crashes: Vec<_> = h.crashes.iter().filter(|c| c.at >= first).collect();
     for c in &crashes {
-        let _ = writeln!(out, "!! {}  the PC died while asleep (Kernel-Power 41)", time::local_short(c.at));
+        let _ = writeln!(
+            out,
+            "{}",
+            crate::trf!(
+                "!! {}  the PC died while asleep (Kernel-Power 41)",
+                "!! {}  bilgisayar uykudayken kapandı (Kernel-Power 41)",
+                time::local_short(c.at)
+            )
+        );
     }
     let shown = &h.sessions[skip..];
     let woken = shown.iter().filter(|s| s.wake.is_unattended()).count();
     let bad = shown.iter().filter(|s| !matches!(s.verdict(), Verdict::Good)).count();
-    let _ = writeln!(out, 
-        "\n{} sleeps · {} woken by a device or timer · {} with a warning · {} crashes",
-        shown.len(),
-        woken,
-        bad,
-        crashes.len()
+    let _ = writeln!(
+        out,
+        "{}",
+        crate::trf!(
+            "\n{} sleeps · {} woken by a device or timer · {} with a warning · {} crashes",
+            "\n{} uyku · {} kez aygıt ya da zamanlayıcı uyandırdı · {} uyarılı · {} çökme",
+            shown.len(),
+            woken,
+            bad,
+            crashes.len()
+        )
     );
     if let Some(health) = h.battery_health {
-        let _ = writeln!(out, "Battery health: {health:.0}% of its original capacity");
+        let _ = writeln!(
+            out,
+            "{}",
+            crate::trf!(
+                "Battery health: {health:.0}% of its original capacity",
+                "Pil sağlığı: yeninin %{health:.0} kadarı"
+            )
+        );
     }
     out
 }

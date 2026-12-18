@@ -125,9 +125,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if lidguard::on_setting_change(hwnd, lparam) == Some(true) {
                     if let Some((_, minutes)) = lidguard::take_report() {
                         ui::notify(
-                            "Hibernated in the bag",
-                            &format!(
-                                "With the lid closed and on battery, your PC stayed awake for {minutes} min. Wakewatch hibernated it to save the battery."
+                            crate::tr!("Hibernated in the bag", "Çantada hazırda beklemeye alındı"),
+                            &crate::trf!(
+                                "With the lid closed and on battery, your PC stayed awake for {minutes} min. Wakewatch hibernated it to save the battery.",
+                                "Kapak kapalı ve pildeyken bilgisayar {minutes} dk uyanık kaldı. Wakewatch pili korumak için hazırda beklemeye aldı."
                             ),
                         );
                         ui::refresh();
@@ -173,6 +174,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 /// Run until Windows shuts down or `wakewatch stop` closes us.
 /// Returns `false` when another recorder is already running.
 pub fn run() -> bool {
+    crate::lang::init();
     let mutex_name = wide(MUTEX_NAME);
     unsafe {
         let mutex = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());

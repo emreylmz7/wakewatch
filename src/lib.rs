@@ -14,6 +14,7 @@ pub mod helper;
 pub mod history;
 pub mod install;
 pub mod journal;
+pub mod lang;
 pub mod lidguard;
 pub mod paths;
 pub mod report;

@@ -3,6 +3,7 @@
 //! `powercfg /srumutil`). The export needs admin, so it runs behind a UAC
 //! prompt; the raw file is deleted right after reading.
 
+use crate::{tr, trf};
 use crate::{journal, paths, time, winutil};
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -187,12 +188,37 @@ fn nice_name(a: &AppUse) -> String {
 // ---------------------------------------------------------------- report
 
 fn day(s: &str) -> String {
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let m: usize = s.get(5..7).and_then(|m| m.parse().ok()).unwrap_or(0);
     let d: u32 = s.get(8..10).and_then(|d| d.parse().ok()).unwrap_or(0);
-    match MONTHS.get(m.wrapping_sub(1)) {
-        Some(name) if d > 0 => format!("{d} {name}"),
+    match time::month_abbr(m) {
+        name if d > 0 && !name.is_empty() => format!("{d} {name}"),
         _ => s.to_owned(),
+    }
+}
+
+fn no_records() -> &'static str {
+    tr!(
+        "Windows has no on-battery records for the last few days.",
+        "Windows'ta son birkaç güne ait pil kaydı yok."
+    )
+}
+
+fn note() -> &'static str {
+    tr!(
+        "Windows' own estimate. The screen's energy counts for the app in front, so the apps you use most \
+         come first. Apps that use a lot in the background, or ones you did not expect, are worth closing. \
+         \"Windows\" is the system itself: services, antivirus, drivers.",
+        "Windows'un kendi tahmini. Ekranın enerjisi öndeki uygulamaya yazılır, bu yüzden en çok kullandıkların \
+         üstte çıkar. Arka planda çok harcayan ya da beklemediğin uygulamaları kapatmaya değer. \
+         \"Windows\" sistemin kendisi: hizmetler, virüs koruması, sürücüler."
+    )
+}
+
+fn span(from: &str, to: &str) -> String {
+    if from.is_empty() {
+        tr!("On battery, last few days", "Pildeyken, son birkaç gün").to_owned()
+    } else {
+        trf!("On battery, {} to {}", "Pildeyken, {} – {}", day(from), day(to))
     }
 }
 
@@ -206,27 +232,30 @@ pub fn shares(u: &Usage, names: impl Fn(&AppUse) -> String) -> Vec<(String, f64,
 }
 
 pub fn report(u: &Usage, rows: &[(String, f64, f64)]) -> String {
+    report_text(&u.from, &u.to, rows)
+}
+
+fn report_text(from: &str, to: &str, rows: &[(String, f64, f64)]) -> String {
     let mut o = String::new();
-    let _ = writeln!(o, "WHAT USED THE BATTERY\n=====================\n");
+    let _ = writeln!(o, "{}", tr!("WHAT USED THE BATTERY\n=====================\n", "PİLİ NE TÜKETTİ\n===============\n"));
     if rows.is_empty() {
-        let _ = writeln!(o, "Windows has no on-battery records for the last few days.");
+        let _ = writeln!(o, "{}", no_records());
         return o;
     }
-    let _ = writeln!(o, "On battery, {} to {}. Share of the energy apps used:\n", day(&u.from), day(&u.to));
+    let _ = writeln!(o, "{}. {}\n", span(from, to), tr!("Share of the energy apps used:", "Uygulamaların enerji payı:"));
     for (name, pct, bg) in rows.iter().take(15) {
         if *pct < 0.5 {
             break;
         }
-        let note = if *bg >= 1.0 && *bg >= pct / 2.0 { format!("   ({bg:.0}% while in the background)") } else { String::new() };
-        let _ = writeln!(o, "  {pct:>3.0}%  {name}{note}");
+        let note = if *bg >= 1.0 && *bg >= pct / 2.0 {
+            let b = crate::lang::pct(*bg);
+            trf!("   ({b} while in the background)", "   ({b} kadarı arka plandayken)")
+        } else {
+            String::new()
+        };
+        let _ = writeln!(o, "  {:>4}  {name}{note}", crate::lang::pct(*pct));
     }
-    let _ = writeln!(
-        o,
-        "\nThis is Windows' own estimate. The screen's energy counts for the app in front,\n\
-         so the apps you use most come first. Look for apps that use a lot while in the\n\
-         background, or ones you did not expect: closing them saves battery.\n\
-         \"Windows\" is the system itself: services, antivirus, drivers."
-    );
+    let _ = writeln!(o, "\n{}", note());
     o
 }
 
@@ -243,8 +272,8 @@ pub fn summary_line(now: i64) -> Option<String> {
     if now - s.checked > 14 * 86_400 || s.apps.is_empty() {
         return None;
     }
-    let list: Vec<String> = s.apps.iter().take(3).map(|(n, p, _)| format!("{n} {p:.0}%")).collect();
-    Some(format!("Most battery use lately: {}.", list.join(", ")))
+    let list: Vec<String> = s.apps.iter().take(3).map(|(n, p, _)| format!("{n} {}", crate::lang::pct(*p))).collect();
+    Some(trf!("Most battery use lately: {}.", "Son günlerde pili en çok: {}.", list.join(", ")))
 }
 
 fn summary_file() -> PathBuf {
@@ -299,33 +328,24 @@ pub fn page(s: &Summary, file: Option<PathBuf>) -> crate::view::Page {
         .filter(|a| a.1 >= 0.5)
         .map(|(name, pct, bg)| {
             let heavy_bg = *bg >= 1.0 && *bg >= pct / 2.0;
+            let b = crate::lang::pct(*bg);
             PageRow {
                 label: name.clone(),
-                value: format!("{pct:.0}%"),
-                sub: heavy_bg.then(|| format!("{bg:.0}% of it while in the background")),
+                value: crate::lang::pct(*pct),
+                sub: heavy_bg.then(|| trf!("{b} of it while in the background", "{b} kadarı arka plandayken")),
                 flag: (heavy_bg && *bg >= 5.0).then_some(Level::Warn),
             }
         })
         .collect();
-    let subtitle = if s.from.is_empty() {
-        "On battery, last few days".to_owned()
-    } else {
-        format!("On battery, {} to {}", day(&s.from), day(&s.to))
-    };
     Page {
-        title: "What used the battery?".into(),
-        subtitle,
+        title: crate::view::Action::BatteryApps.page_title().into(),
+        subtitle: span(&s.from, &s.to),
         sections: vec![Section {
-            head: "Share of the energy apps used".into(),
+            head: tr!("Share of the energy apps used", "Uygulamaların enerji payı").into(),
             rows,
-            empty: Some("Windows has no on-battery records for the last few days.".into()),
+            empty: Some(no_records().into()),
         }],
-        note: Some(
-            "Windows' own estimate. The screen's energy counts for the app in front, so the apps you use most \
-             come first. Apps that use a lot in the background, or ones you did not expect, are worth closing. \
-             \"Windows\" is the system itself: services, antivirus, drivers."
-                .into(),
-        ),
+        note: Some(note().into()),
         file,
     }
 }
@@ -377,10 +397,13 @@ pub fn check(owner: HWND) -> Option<PathBuf> {
     let _ = std::fs::create_dir_all(&dir);
     if crate::helper::run("energy") == Some(0) {
         let from = crate::helper::out_dir();
-        for f in ["battery-apps.txt", "app-energy.txt"] {
-            let _ = std::fs::copy(from.join(f), dir.join(f));
+        let _ = std::fs::copy(from.join("app-energy.txt"), dir.join("app-energy.txt"));
+        // The helper writes in its own language: the text file comes from here.
+        let path = dir.join("battery-apps.txt");
+        if let Some(s) = last_summary() {
+            let _ = std::fs::write(&path, report_text(&s.from, &s.to, &s.apps).replace('\n', "\r\n"));
         }
-        return Some(dir.join("battery-apps.txt"));
+        return Some(path);
     }
     let csv = dir.join("srum-export.csv");
     let _ = std::fs::remove_file(&csv);

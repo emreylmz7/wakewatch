@@ -59,12 +59,14 @@ fn write_report(lines: &[String], boot_ts: i64) -> (PathBuf, String) {
     let boot_local = time::local_string(restart_ts);
 
     let summary = if asleep {
-        format!(
-            "Your PC went to sleep at {last_local} and did not wake up properly. Windows started again at {boot_local}."
+        crate::trf!(
+            "Your PC went to sleep at {last_local} and did not wake up properly. Windows started again at {boot_local}.",
+            "Bilgisayar {last_local} saatinde uykuya geçti ve düzgün uyanamadı. Windows {boot_local} saatinde yeniden başladı."
         )
     } else {
-        format!(
-            "Your PC stopped suddenly at about {last_local} while it was running (no clean shutdown). Windows started again at {boot_local}."
+        crate::trf!(
+            "Your PC stopped suddenly at about {last_local} while it was running (no clean shutdown). Windows started again at {boot_local}.",
+            "Bilgisayar çalışırken yaklaşık {last_local} saatinde aniden kapandı (düzgün kapanmadı). Windows {boot_local} saatinde yeniden başladı."
         )
     };
 

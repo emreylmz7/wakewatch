@@ -2,6 +2,7 @@
 //! awake and changing what may wake it both need admin rights, so each of
 //! these asks Windows for permission (the UAC prompt) and nothing more.
 
+use crate::tr;
 use crate::history::History;
 use crate::view::{Level, Page, PageRow, Section};
 use crate::{paths, winutil};
@@ -86,21 +87,24 @@ fn parse_requests(raw: &str) -> Vec<(String, String, String)> {
 
 fn section_meaning(s: &str) -> &'static str {
     match s {
-        "DISPLAY" => "keeps the screen on",
-        "SYSTEM" => "keeps the PC from sleeping",
-        "AWAYMODE" => "keeps the PC in away mode",
-        "EXECUTION" => "keeps a program running",
-        "PERFBOOST" => "keeps performance up",
-        "ACTIVELOCKSCREEN" => "keeps the lock screen on",
-        _ => "keeps the PC awake",
+        "DISPLAY" => tr!("keeps the screen on", "ekranı açık tutuyor"),
+        "SYSTEM" => tr!("keeps the PC from sleeping", "bilgisayarın uyumasını engelliyor"),
+        "AWAYMODE" => tr!("keeps the PC in away mode", "bilgisayarı uzakta modunda tutuyor"),
+        "EXECUTION" => tr!("keeps a program running", "bir programı çalışır tutuyor"),
+        "PERFBOOST" => tr!("keeps performance up", "performansı yüksek tutuyor"),
+        "ACTIVELOCKSCREEN" => tr!("keeps the lock screen on", "kilit ekranını açık tutuyor"),
+        _ => tr!("keeps the PC awake", "bilgisayarı uyanık tutuyor"),
     }
 }
 
 fn device_note(d: &str) -> &'static str {
     if is_input_device(d) {
-        "A bump of the mouse in a bag can wake it."
+        tr!("A bump of the mouse in a bag can wake it.", "Çantada fareye bir çarpma onu uyandırabilir.")
     } else if d.to_lowercase().contains("ethernet") || d.contains("GbE") || d.contains("Wi") {
-        "Network traffic can wake it, only with a cable plugged in."
+        tr!(
+            "Network traffic can wake it, only with a cable plugged in.",
+            "Ağ trafiği uyandırabilir, yalnız kablo takılıyken."
+        )
     } else {
         ""
     }
@@ -109,7 +113,7 @@ fn device_note(d: &str) -> &'static str {
 /// The same findings as a page in the window.
 pub fn awake_page(reqs: &[(String, String, String)], armed: &[String], timers: &[&str], file: Option<PathBuf>) -> Page {
     let now = Section {
-        head: "Keeping it awake right now".into(),
+        head: tr!("Keeping it awake right now", "Şu an uyanık tutanlar").into(),
         rows: reqs
             .iter()
             .map(|(section, who, why)| PageRow {
@@ -123,10 +127,10 @@ pub fn awake_page(reqs: &[(String, String, String)], armed: &[String], timers: &
                 flag: Some(Level::Warn),
             })
             .collect(),
-        empty: Some("Nothing. Windows is free to sleep.".into()),
+        empty: Some(nothing_awake().into()),
     };
     let devices = Section {
-        head: "May wake it from sleep".into(),
+        head: tr!("May wake it from sleep", "Uykudan uyandırabilir").into(),
         rows: armed
             .iter()
             .map(|d| PageRow {
@@ -136,28 +140,43 @@ pub fn awake_page(reqs: &[(String, String, String)], armed: &[String], timers: &
                 flag: None,
             })
             .collect(),
-        empty: Some("No devices.".into()),
+        empty: Some(tr!("No devices.", "Aygıt yok.").into()),
     };
     let timer_rows = Section {
-        head: "Wake timers".into(),
+        head: tr!("Wake timers", "Uyandırma zamanlayıcıları").into(),
         // One line means "no wake timers" in the local language.
         rows: if timers.len() <= 1 {
             Vec::new()
         } else {
             timers.iter().map(|l| PageRow { label: (*l).to_owned(), ..Default::default() }).collect()
         },
-        empty: Some("No program asked Windows to wake the PC later.".into()),
+        empty: Some(
+            tr!("No program asked Windows to wake the PC later.", "Hiçbir program bilgisayarı sonra uyandırmak istememiş.")
+                .into(),
+        ),
     };
     Page {
-        title: "Why won't it sleep?".into(),
-        subtitle: "What Windows says right now".into(),
+        title: crate::view::Action::WhyAwake.page_title().into(),
+        subtitle: tr!("What Windows says right now", "Windows'un şu an söyledikleri").into(),
         sections: vec![now, devices, timer_rows],
-        note: (!reqs.is_empty()).then(|| {
-            "Common causes: a video or music tab, a call app, a game, or a file being shared. Closing it lets the PC sleep again."
-                .to_owned()
-        }),
+        note: (!reqs.is_empty()).then(|| common_causes().replace('\n', " ")),
         file,
     }
+}
+
+fn nothing_awake() -> &'static str {
+    tr!("Nothing. Windows is free to sleep.", "Hiçbir şey. Windows uyuyabilir.")
+}
+
+fn none() -> &'static str {
+    tr!("None.", "Yok.")
+}
+
+fn common_causes() -> &'static str {
+    tr!(
+        "Common causes: a video or music tab, a call app, a game,\nor a file being shared. Closing it lets the PC sleep again.",
+        "Sık nedenler: video ya da müzik sekmesi, görüşme uygulaması, oyun\nya da paylaşılan bir dosya. Kapatınca bilgisayar yeniden uyuyabilir."
+    )
 }
 
 fn capital(s: &str) -> String {
@@ -190,12 +209,18 @@ pub fn why_awake(owner: HWND, history: Option<&History>) -> Option<(PathBuf, Pag
     let _ = std::fs::remove_file(&timers);
 
     let mut o = String::new();
-    let _ = writeln!(o, "WHY WON'T IT SLEEP?\n===================\n");
-    let _ = writeln!(o, "1. Right now, these keep the PC awake");
-    let _ = writeln!(o, "   (the screen or the PC cannot sleep while they are here)\n");
+    let _ = writeln!(o, "{}", tr!("WHY WON'T IT SLEEP?\n===================\n", "NEDEN UYUMUYOR?\n===============\n"));
+    let _ = writeln!(
+        o,
+        "{}",
+        tr!(
+            "1. Right now, these keep the PC awake\n   (the screen or the PC cannot sleep while they are here)\n",
+            "1. Şu an bunlar bilgisayarı uyanık tutuyor\n   (bunlar varken ekran ya da bilgisayar uyuyamaz)\n"
+        )
+    );
     let reqs = parse_requests(&req_raw);
     if reqs.is_empty() {
-        let _ = writeln!(o, "   Nothing. Windows is free to sleep.\n");
+        let _ = writeln!(o, "   {}\n", nothing_awake());
     } else {
         for (section, who, why) in &reqs {
             let _ = writeln!(o, "   - {who}: {}", section_meaning(section));
@@ -203,14 +228,13 @@ pub fn why_awake(owner: HWND, history: Option<&History>) -> Option<(PathBuf, Pag
                 let _ = writeln!(o, "     {why}");
             }
         }
-        let _ = writeln!(o, "\n   Common causes: a video or music tab, a call app, a game,");
-        let _ = writeln!(o, "   or a file being shared. Closing it lets the PC sleep again.\n");
+        let _ = writeln!(o, "\n   {}\n", common_causes().replace('\n', "\n   "));
     }
 
-    let _ = writeln!(o, "2. These devices may wake the PC from sleep\n");
+    let _ = writeln!(o, "{}", tr!("2. These devices may wake the PC from sleep\n", "2. Bu aygıtlar bilgisayarı uykudan uyandırabilir\n"));
     let armed = wake_armed();
     if armed.is_empty() {
-        let _ = writeln!(o, "   None.\n");
+        let _ = writeln!(o, "   {}\n", none());
     } else {
         for d in &armed {
             let note = device_note(d);
@@ -223,10 +247,17 @@ pub fn why_awake(owner: HWND, history: Option<&History>) -> Option<(PathBuf, Pag
         let _ = writeln!(o);
     }
 
-    let _ = writeln!(o, "3. Wake timers (programs that asked Windows to wake the PC later)\n");
+    let _ = writeln!(
+        o,
+        "{}",
+        tr!(
+            "3. Wake timers (programs that asked Windows to wake the PC later)\n",
+            "3. Uyandırma zamanlayıcıları (bilgisayarı sonra uyandırmak isteyen programlar)\n"
+        )
+    );
     let timer_lines: Vec<&str> = timer_raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     if timer_lines.len() <= 1 {
-        let _ = writeln!(o, "   None.\n");
+        let _ = writeln!(o, "   {}\n", none());
     } else {
         for l in timer_lines {
             let _ = writeln!(o, "   {l}");
@@ -235,7 +266,7 @@ pub fn why_awake(owner: HWND, history: Option<&History>) -> Option<(PathBuf, Pag
     }
 
     if let Some(h) = history {
-        let _ = writeln!(o, "4. Recent sleeps\n");
+        let _ = writeln!(o, "{}", tr!("4. Recent sleeps\n", "4. Son uykular\n"));
         for line in crate::history::text(h, 14).lines() {
             let _ = writeln!(o, "   {line}");
         }

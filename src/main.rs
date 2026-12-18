@@ -128,8 +128,13 @@ fn main() -> ExitCode {
         "app-report" => {
             print!("{}", wakewatch::appenergy::report_from_file(args.get(1).map(String::as_str).unwrap_or("")));
         }
-        "preview" => preview(
-            args.get(1).map(String::as_str).unwrap_or("wakewatch-preview.bmp"),
+        "preview" => preview({
+            // A trailing `tr` or `en` picks the language of the picture.
+            if let Some(l) = args.iter().skip(2).find(|a| *a == "tr" || *a == "en") {
+                wakewatch::lang::force(l == "tr");
+            }
+            args.get(1).map(String::as_str).unwrap_or("wakewatch-preview.bmp")
+        },
             args.get(2).map(String::as_str),
             args.get(3).and_then(|s| s.parse().ok()),
             args.get(4).map(String::as_str),

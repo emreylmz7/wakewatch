@@ -145,7 +145,7 @@ pub fn apply_elevated(limit: Option<u8>, out: &std::path::Path) -> i32 {
 /// is set up, else behind a UAC prompt. `Ok` carries the limit now set (100
 /// for none); `Err(None)` means the UAC prompt was declined.
 pub fn set(owner: HWND, limit: Option<u8>) -> Result<u8, Option<String>> {
-    let addr = address().ok_or_else(|| Some("This laptop is not supported.".to_owned()))?;
+    let addr = address().ok_or_else(|| Some(crate::tr!("This laptop is not supported.", "Bu laptop desteklenmiyor.").to_owned()))?;
     let pct = limit.unwrap_or(100);
     let job = if limit.is_some() { "charge-80" } else { "charge-full" };
     let (exit, out) = match crate::helper::run(job) {
@@ -170,7 +170,7 @@ pub fn set(owner: HWND, limit: Option<u8>) -> Result<u8, Option<String>> {
         ],
     );
     if exit != 0 {
-        return Err(Some(field("error=").unwrap_or_else(|| "The firmware did not take the new value.".to_owned())));
+        return Err(Some(field("error=").unwrap_or_else(|| crate::tr!("The firmware did not take the new value.", "Donanım yeni değeri almadı.").to_owned())));
     }
     paths::set_setting("charge_limit", &limit.map_or("off".to_owned(), |p| p.to_string()));
     Ok(pct)

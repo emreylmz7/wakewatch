@@ -80,14 +80,37 @@ pub fn local_string(ts: i64) -> String {
 
 /// `Wed 17 Dec 23:03` in local time.
 pub fn local_short(ts: i64) -> String {
-    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
+    let days: [&str; 7] = if crate::lang::turkish() {
+        ["Per", "Cum", "Cmt", "Paz", "Pzt", "Sal", "Çar"]
+    } else {
+        ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+    };
     let local = ts + local_offset();
     let (_, mo, d, h, mi, _) = split(local);
-    let weekday = DAYS[local.div_euclid(86_400).rem_euclid(7) as usize];
-    format!("{weekday} {d} {} {h:02}:{mi:02}", MONTHS[(mo - 1) as usize])
+    let weekday = days[local.div_euclid(86_400).rem_euclid(7) as usize];
+    format!("{weekday} {d} {} {h:02}:{mi:02}", month_abbr(mo as usize))
+}
+
+/// `Dec` / `Ara` for month 1–12.
+pub fn month_abbr(m: usize) -> &'static str {
+    const EN: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const TR: [&str; 12] = ["Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara"];
+    let names = if crate::lang::turkish() { TR } else { EN };
+    names.get(m.wrapping_sub(1)).copied().unwrap_or("")
+}
+
+/// `since Jul` / `Temmuz'dan beri`, for the month of `ts`.
+pub fn since_month(ts: i64) -> String {
+    const TR: [&str; 12] = [
+        "Ocak'tan", "Şubat'tan", "Mart'tan", "Nisan'dan", "Mayıs'tan", "Haziran'dan", "Temmuz'dan",
+        "Ağustos'tan", "Eylül'den", "Ekim'den", "Kasım'dan", "Aralık'tan",
+    ];
+    let (_, mo, ..) = split(ts + local_offset());
+    if crate::lang::turkish() {
+        format!("{} beri", TR[(mo - 1) as usize])
+    } else {
+        format!("since {}", month_abbr(mo as usize))
+    }
 }
 
 /// `07:16` in local time.
@@ -107,11 +130,11 @@ pub fn human_duration(secs: i64) -> String {
     let secs = secs.max(0);
     let (d, h, m) = (secs / 86_400, secs / 3600 % 24, secs / 60 % 60);
     if d > 0 {
-        format!("{d} d {h} h")
+        crate::trf!("{d} d {h} h", "{d} g {h} sa")
     } else if h > 0 {
-        format!("{h} h {m:02} min")
+        crate::trf!("{h} h {m:02} min", "{h} sa {m:02} dk")
     } else {
-        format!("{m} min")
+        crate::trf!("{m} min", "{m} dk")
     }
 }
 

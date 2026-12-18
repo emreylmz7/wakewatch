@@ -1,8 +1,9 @@
 //! What the tray icon and its window say, worked out from the sleep history.
 //! Plain data only, so it can be tested without a screen.
 
-use crate::history::{Depth, History, Session, Verdict, Wake};
+use crate::history::{History, Session, Verdict, Wake};
 use crate::time;
+use crate::{tr, trf};
 
 /// Only the last four weeks count: older problems are history.
 pub const WINDOW_DAYS: i64 = 28;
@@ -37,23 +38,23 @@ impl Action {
     /// The title of the page an action opens.
     pub fn page_title(self) -> &'static str {
         match self {
-            Action::BatteryApps => "What used the battery?",
-            Action::WhyAwake => "Why won't it sleep?",
-            Action::Details => "Sleep history",
+            Action::BatteryApps => tr!("What used the battery?", "Pili ne tüketti?"),
+            Action::WhyAwake => tr!("Why won't it sleep?", "Neden uyumuyor?"),
+            Action::Details => tr!("Sleep history", "Uyku geçmişi"),
             _ => "",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Action::Details => "Details",
-            Action::TurnOffUsbWake => "Turn off",
-            Action::WhyAwake => "Why won't it sleep?",
-            Action::StopAt80 => "Stop at 80%",
-            Action::ChargeFull => "Charge to 100%",
-            Action::BatteryApps => "What used the battery?",
-            Action::Back => "Back",
-            Action::OpenText => "Open as text",
+            Action::Details => tr!("Details", "Ayrıntılar"),
+            Action::TurnOffUsbWake => tr!("Turn off", "Kapat"),
+            Action::WhyAwake => tr!("Why won't it sleep?", "Neden uyumuyor?"),
+            Action::StopAt80 => tr!("Stop at 80%", "%80'de durdur"),
+            Action::ChargeFull => tr!("Charge to 100%", "%100'e kadar şarj et"),
+            Action::BatteryApps => tr!("What used the battery?", "Pili ne tüketti?"),
+            Action::Back => tr!("Back", "Geri"),
+            Action::OpenText => tr!("Open as text", "Metin olarak aç"),
         }
     }
 }
@@ -144,14 +145,14 @@ pub fn history_page(h: &History) -> Page {
                 label: time::local_short(c.at),
                 value: String::new(),
                 sub: Some(if c.bugcheck == 0 {
-                    "No blue screen: the power was lost while asleep.".to_owned()
+                    no_blue_screen().to_owned()
                 } else {
-                    format!("Blue screen, code 0x{:X}.", c.bugcheck)
+                    trf!("Blue screen, code 0x{:X}.", "Mavi ekran, kod 0x{:X}.", c.bugcheck)
                 }),
                 flag: Some(Level::Bad),
             })
             .collect();
-        sections.push(Section { head: "Died in its sleep".into(), rows, empty: None });
+        sections.push(Section { head: tr!("Died in its sleep", "Uykuda kapandı").into(), rows, empty: None });
     }
     let rows = h
         .sessions
@@ -159,19 +160,15 @@ pub fn history_page(h: &History) -> Page {
         .rev()
         .take(150)
         .map(|s| {
-            let depth = match s.depth {
-                crate::history::Depth::Sleep => "sleep",
-                crate::history::Depth::Hibernate => "hibernate",
-            };
-            let mut sub = vec![depth.to_owned()];
+            let mut sub = vec![s.depth.word().to_owned()];
             if let Some(r) = &s.reason {
                 sub.push(r.clone());
             }
-            sub.push(format!("woke by {}", short_wake(&s.wake)));
+            sub.push(trf!("woke by {}", "uyandıran: {}", short_wake(&s.wake)));
             sub.push(match &s.battery {
-                Some(b) if !b.on_battery => "plugged in".to_owned(),
-                Some(b) => format!("battery {:.0}% → {:.0}%", b.start_pct, b.end_pct),
-                None => "battery unknown".to_owned(),
+                Some(b) if !b.on_battery => plugged_in().to_owned(),
+                Some(b) => trf!("battery {}", "pil {}", pct_span(b.start_pct, b.end_pct)),
+                None => tr!("battery unknown", "pil bilinmiyor").to_owned(),
             });
             let (flag, why) = match s.verdict() {
                 Verdict::Good => (None, None),
@@ -190,12 +187,22 @@ pub fn history_page(h: &History) -> Page {
             }
         })
         .collect();
-    sections.push(Section { head: "Sleeps, newest first".into(), rows, empty: Some("Windows has no sleep recorded yet.".into()) });
+    sections.push(Section {
+        head: tr!("Sleeps, newest first", "Uykular, en yenisi üstte").into(),
+        rows,
+        empty: Some(no_sleep_yet().into()),
+    });
     Page {
-        title: "Sleep history".into(),
-        subtitle: format!("{} sleeps from the Windows logs", h.sessions.len()),
+        title: Action::Details.page_title().into(),
+        subtitle: trf!("{} sleeps from the Windows logs", "Windows kayıtlarından {} uyku", h.sessions.len()),
         sections,
-        note: Some("A dot marks a sleep worth a look: fast battery drain, or woken up on its own.".into()),
+        note: Some(
+            tr!(
+                "A dot marks a sleep worth a look: fast battery drain, or woken up on its own.",
+                "Noktalı uykulara bakmaya değer: pil hızlı gitmiş ya da kendi kendine uyanmış."
+            )
+            .into(),
+        ),
         file: None,
     }
 }
@@ -212,27 +219,40 @@ pub fn charge_note(state: crate::charge::State, plugged_full: Option<f64>) -> Op
     use crate::charge::State;
     if let State::Limited(p) = state {
         return Some(ChargeNote {
-            text: format!("Charging stops at {p}% while plugged in, to slow wear."),
+            text: trf!(
+                "Charging stops at {p}% while plugged in, to slow wear.",
+                "Prizdeyken şarj %{p} olunca duruyor; pil daha yavaş yıpranır."
+            ),
             action: Some(Action::ChargeFull),
         });
     }
     let share = plugged_full.filter(|&s| s >= 0.3)?;
     let how = if share >= 0.75 {
-        "most of the time"
+        tr!("most of the time", "çoğu zaman")
     } else if share >= 0.55 {
-        "more than half the time"
+        tr!("more than half the time", "zamanın yarısından fazlasında")
     } else if share >= 0.45 {
-        "about half the time"
+        tr!("about half the time", "zamanın yaklaşık yarısında")
     } else if share >= 0.38 {
-        "almost half the time"
+        tr!("almost half the time", "zamanın neredeyse yarısında")
     } else {
-        "a third of the time"
+        tr!("a third of the time", "zamanın üçte birinde")
     };
     let (advice, action) = match state {
-        State::Unsupported => ("Your laptop maker's app may let you stop charging at 80%.", None),
-        _ => ("Stopping at 80% slows wear.", Some(Action::StopAt80)),
+        State::Unsupported => (
+            tr!(
+                "Your laptop maker's app may let you stop charging at 80%.",
+                "Laptop üreticinin uygulaması şarjı %80'de durdurmana izin verebilir."
+            ),
+            None,
+        ),
+        _ => (tr!("Stopping at 80% slows wear.", "%80'de durdurmak yıpranmayı yavaşlatır."), Some(Action::StopAt80)),
     };
-    Some(ChargeNote { text: format!("Plugged in, it sat at 100% {how} lately. {advice}"), action })
+    let text = trf!(
+        "Plugged in, it sat at 100% {how} lately. {advice}",
+        "Son zamanlarda prizdeyken {how} %100'de bekledi. {advice}"
+    );
+    Some(ChargeNote { text, action })
 }
 
 fn month(ts: i64) -> String {
@@ -246,21 +266,27 @@ fn battery_view(h: &History, now: i64) -> Option<BatteryView> {
     let first = pts.first().copied()?;
     let change = (pts.len() >= 3).then(|| {
         let diff = health - first.1;
+        let since = time::since_month(first.0);
         if diff.abs() < 0.5 {
-            format!("steady since {}", month(first.0))
+            trf!("steady {since}", "{since} sabit")
         } else if diff < 0.0 {
-            format!("−{:.0} since {}", -diff, month(first.0))
+            trf!("−{:.0} {since}", "{since} −{:.0}", -diff)
         } else {
-            format!("+{:.0} since {}", diff, month(first.0))
+            trf!("+{:.0} {since}", "{since} +{:.0}", diff)
         }
     });
     let runtime = match (h.runtime_now, h.runtime_new) {
-        (Some(n), Some(d)) => Some(format!(
+        (Some(n), Some(d)) => Some(trf!(
             "A full charge lasts about {} ({} when new).",
+            "Tam şarj yaklaşık {} gidiyor (yeniyken {}).",
             time::human_duration(n),
             time::human_duration(d)
         )),
-        (Some(n), None) => Some(format!("A full charge lasts about {}.", time::human_duration(n))),
+        (Some(n), None) => Some(trf!(
+            "A full charge lasts about {}.",
+            "Tam şarj yaklaşık {} gidiyor.",
+            time::human_duration(n)
+        )),
         _ => None,
     };
     Some(BatteryView {
@@ -295,36 +321,57 @@ fn day_month(ts: i64) -> String {
 
 fn short_wake(w: &Wake) -> String {
     match w {
-        Wake::Unknown => "lid or a key".into(),
-        Wake::PowerButton => "power button".into(),
-        Wake::Device(t) if t.contains("USB") => "a USB device".into(),
+        Wake::Unknown => tr!("lid or a key", "kapak ya da bir tuş").into(),
+        Wake::PowerButton => tr!("power button", "güç düğmesi").into(),
+        Wake::Device(t) if t.contains("USB") => tr!("a USB device", "bir USB aygıtı").into(),
         Wake::Device(t) if t.to_lowercase().contains("ethernet") || t.contains("GbE") => {
-            "the network card".into()
+            tr!("the network card", "ağ kartı").into()
         }
         Wake::Device(t) => t.chars().take(32).collect(),
-        Wake::Timer(o) if o.is_empty() => "a wake timer".into(),
-        Wake::Timer(o) => format!("timer: {}", o.chars().take(26).collect::<String>()),
-        Wake::SleepToHibernate => "moved to hibernate".into(),
-        Wake::Other(n) => format!("other (type {n})"),
+        Wake::Timer(o) if o.is_empty() => tr!("a wake timer", "bir uyandırma zamanlayıcısı").into(),
+        Wake::Timer(o) => trf!("timer: {}", "zamanlayıcı: {}", o.chars().take(26).collect::<String>()),
+        Wake::SleepToHibernate => tr!("moved to hibernate", "hazırda bekletmeye geçti").into(),
+        Wake::Other(n) => trf!("other (type {n})", "diğer (tür {n})"),
     }
 }
 
 fn short_reason(r: &str) -> &str {
-    match r {
-        "lid or power button" => "lid or button",
-        other => other,
+    if r == crate::history::reason_label(0) {
+        tr!("lid or button", "kapak ya da düğme")
+    } else {
+        r
     }
+}
+
+pub(crate) fn plugged_in() -> &'static str {
+    tr!("plugged in", "prizde")
+}
+
+pub(crate) fn no_sleep_yet() -> &'static str {
+    tr!("Windows has no sleep recorded yet.", "Windows'ta henüz kayıtlı uyku yok.")
+}
+
+fn no_blue_screen() -> &'static str {
+    tr!(
+        "No blue screen: the power was lost while asleep.",
+        "Mavi ekran yok: uykudayken elektrik kesilmiş gibi kapandı."
+    )
+}
+
+/// `96% → 90%` / `%96 → %90`
+fn pct_span(a: f64, b: f64) -> String {
+    format!("{} → {}", crate::lang::pct(a), crate::lang::pct(b))
 }
 
 fn battery_text(s: &Session, with_pct_sign_both: bool) -> String {
     match &s.battery {
-        Some(b) if !b.on_battery => "plugged in".into(),
-        Some(b) if with_pct_sign_both => format!("{:.0}% → {:.0}%", b.start_pct, b.end_pct),
-        Some(b) => format!("{:.0} → {:.0}%", b.start_pct, b.end_pct),
+        Some(b) if !b.on_battery => plugged_in().into(),
+        Some(b) if with_pct_sign_both => pct_span(b.start_pct, b.end_pct),
+        Some(b) => trf!("{:.0} → {:.0}%", "%{:.0} → {:.0}", b.start_pct, b.end_pct),
         None => match &s.wake {
-            Wake::Device(t) if t.contains("USB") => "USB wake".into(),
-            Wake::Device(_) => "device wake".into(),
-            Wake::Timer(_) => "timer wake".into(),
+            Wake::Device(t) if t.contains("USB") => tr!("USB wake", "USB ile").into(),
+            Wake::Device(_) => tr!("device wake", "aygıtla").into(),
+            Wake::Timer(_) => tr!("timer wake", "zamanlayıcıyla").into(),
             _ => "–".into(),
         },
     }
@@ -332,9 +379,9 @@ fn battery_text(s: &Session, with_pct_sign_both: bool) -> String {
 
 fn count_word(n: usize) -> String {
     match n {
-        1 => "once".into(),
-        2 => "twice".into(),
-        n => format!("{n} times"),
+        1 => tr!("once", "1 kez").into(),
+        2 => tr!("twice", "2 kez").into(),
+        n => trf!("{n} times", "{n} kez"),
     }
 }
 
@@ -343,8 +390,8 @@ fn join_dates(ts: &[i64]) -> String {
     match parts.len() {
         0 => String::new(),
         1 => parts[0].clone(),
-        2 => format!("{} and {}", parts[0], parts[1]),
-        n => format!("{}, … and {}", parts[..2].join(", "), parts[n - 1]),
+        2 => trf!("{} and {}", "{} ve {}", parts[0], parts[1]),
+        n => trf!("{}, … and {}", "{}, … ve {}", parts[..2].join(", "), parts[n - 1]),
     }
 }
 
@@ -372,13 +419,13 @@ pub fn build_with(h: &History, now: i64, usb_wake_armed: bool, guards: &[(i64, i
     if let Some(last) = crashes.last() {
         let times: Vec<i64> = crashes.iter().map(|c| c.at).collect();
         let cause = if crashes.iter().all(|c| c.bugcheck == 0) {
-            "No blue screen: the power was lost while asleep."
+            no_blue_screen()
         } else {
-            "Windows stopped with an error (blue screen)."
+            tr!("Windows stopped with an error (blue screen).", "Windows bir hatayla durdu (mavi ekran).")
         };
         issues.push(Issue {
             level: Level::Bad,
-            title: format!("Died in its sleep {}", count_word(crashes.len())),
+            title: trf!("Died in its sleep {}", "Uykuda {} kapandı", count_word(crashes.len())),
             body: format!("{}. {cause}", join_dates(&times)),
             action: Action::Details,
             at: last.at,
@@ -393,12 +440,13 @@ pub fn build_with(h: &History, now: i64, usb_wake_armed: bool, guards: &[(i64, i
         let b = worst.battery.as_ref().unwrap();
         let lost = b.start_pct - b.end_pct;
         let level = if matches!(worst.verdict(), Verdict::Bad(_)) { Level::Bad } else { Level::Warn };
-        let more = if hot.len() > 1 { format!(" ({} sleeps like this)", hot.len()) } else { String::new() };
+        let more = if hot.len() > 1 { trf!(" ({} sleeps like this)", " (böyle {} uyku var)", hot.len()) } else { String::new() };
         issues.push(Issue {
             level,
-            title: "Battery drained while asleep".into(),
-            body: format!(
+            title: drained_title().into(),
+            body: trf!(
                 "Lost {lost:.0}% in {} on {}{more}. It was probably awake in the bag.",
+                "{1}: {0} içinde %{lost:.0} gitti{more}. Büyük ihtimalle çantada uyanık kaldı.",
                 time::human_duration(worst.duration()),
                 day_month(worst.start)
             ),
@@ -411,16 +459,20 @@ pub fn build_with(h: &History, now: i64, usb_wake_armed: bool, guards: &[(i64, i
     if let Some((last, minutes)) = guards.last() {
         let when = format!("{} {}", day_month(*last), time::local_hm(*last));
         let body = if guards.len() == 1 {
-            format!("On battery, it stayed awake {minutes} min with the lid closed ({when}). Wakewatch hibernated it.")
+            trf!(
+                "On battery, it stayed awake {minutes} min with the lid closed ({when}). Wakewatch hibernated it.",
+                "Pildeyken kapak kapalı {minutes} dk uyanık kaldı ({when}). Wakewatch hazırda beklemeye aldı."
+            )
         } else {
-            format!(
+            trf!(
                 "On battery, it stayed awake with the lid closed {}. Last: {when}, {minutes} min. Wakewatch hibernated it each time.",
+                "Pildeyken kapak kapalı {} uyanık kaldı. Son: {when}, {minutes} dk. Wakewatch her seferinde hazırda beklemeye aldı.",
                 count_word(guards.len())
             )
         };
         issues.push(Issue {
             level: Level::Warn,
-            title: "Awake with the lid closed".into(),
+            title: tr!("Awake with the lid closed", "Kapak kapalıyken uyanık").into(),
             body,
             action: Action::Details,
             at: *last,
@@ -430,13 +482,13 @@ pub fn build_with(h: &History, now: i64, usb_wake_armed: bool, guards: &[(i64, i
     let woken: Vec<&&Session> = recent.iter().filter(|s| s.wake.is_unattended()).collect();
     if let Some(last) = woken.last() {
         let usb = woken.iter().all(|s| matches!(&s.wake, Wake::Device(t) if t.contains("USB")));
-        let who = if usb { "The mouse or keyboard".to_owned() } else { short_wake(&last.wake) };
-        let who = if usb { who } else { format!("{}{}", who[..1].to_uppercase(), &who[1..]) };
+        let who = if usb { mouse_or_keyboard().to_owned() } else { capital(&short_wake(&last.wake)) };
         issues.push(Issue {
             level: Level::Warn,
-            title: if usb { "USB wake-ups".into() } else { "Woken up on its own".into() },
-            body: format!(
+            title: if usb { tr!("USB wake-ups", "USB uyandırmaları").into() } else { woken_title().into() },
+            body: trf!(
                 "{who} woke the PC {} on its own. Last: {}.",
+                "{who} bilgisayarı {} kendiliğinden uyandırdı. Son: {}.",
                 count_word(woken.len()),
                 day_month(last.end)
             ),
@@ -452,16 +504,13 @@ pub fn build_with(h: &History, now: i64, usb_wake_armed: bool, guards: &[(i64, i
             day(s.start),
             time::local_hm(s.start),
             time::local_hm(s.end),
-            match s.depth {
-                Depth::Sleep => "sleep",
-                Depth::Hibernate => "hibernate",
-            },
+            s.depth.word(),
             s.reason.as_deref().map(|r| format!(" · {}", short_reason(r))).unwrap_or_default()
         ),
         battery: match &s.battery {
-            Some(b) if !b.on_battery => format!("plugged in ({:.0}%)", b.end_pct),
+            Some(b) if !b.on_battery => format!("{} ({})", plugged_in(), crate::lang::pct(b.end_pct)),
             Some(_) => battery_text(s, true),
-            None => "not recorded".into(),
+            None => tr!("not recorded", "kayıt yok").into(),
         },
         woke: short_wake(&s.wake),
         drop: s.battery.as_ref().filter(|b| b.on_battery).map(|b| b.start_pct - b.end_pct),
@@ -487,9 +536,9 @@ pub fn build_with(h: &History, now: i64, usb_wake_armed: bool, guards: &[(i64, i
 impl View {
     pub fn status(&self) -> String {
         match self.issues.len() {
-            0 => "Sleeping well".into(),
-            1 => "1 thing needs attention".into(),
-            n => format!("{n} things need attention"),
+            0 => tr!("Sleeping well", "Uykular iyi").into(),
+            1 => tr!("1 thing needs attention", "Bakılması gereken 1 şey var").into(),
+            n => trf!("{n} things need attention", "Bakılması gereken {n} şey var"),
         }
     }
 
@@ -497,10 +546,10 @@ impl View {
     pub fn tooltip(&self) -> String {
         let mut t = match &self.last {
             Some(l) => match l.drop {
-                Some(d) if d >= 0.5 => format!("Last sleep: {}, battery −{d:.0}%", l.duration),
-                _ => format!("Last sleep: {}", l.duration),
+                Some(d) if d >= 0.5 => trf!("Last sleep: {}, battery −{d:.0}%", "Son uyku: {}, pil −%{d:.0}", l.duration),
+                _ => trf!("Last sleep: {}", "Son uyku: {}", l.duration),
             },
-            None => "Wakewatch: no sleep recorded yet".into(),
+            None => tr!("Wakewatch: no sleep recorded yet", "Wakewatch: henüz kayıtlı uyku yok").into(),
         };
         if !self.issues.is_empty() {
             t.push_str(" · ");
@@ -515,10 +564,27 @@ impl View {
     }
 }
 
+pub(crate) fn drained_title() -> &'static str {
+    tr!("Battery drained while asleep", "Uykuda pil hızlı gitti")
+}
+
+pub(crate) fn woken_title() -> &'static str {
+    tr!("Woken up on its own", "Kendi kendine uyandı")
+}
+
+pub(crate) fn mouse_or_keyboard() -> &'static str {
+    tr!("The mouse or keyboard", "Fare ya da klavye")
+}
+
+pub(crate) fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::{Battery, Crash};
+    use crate::history::{Battery, Crash, Depth};
 
     fn s(start: i64, hours: f64, wake: Wake, bat: Option<(f64, f64)>) -> Session {
         Session {
@@ -579,6 +645,27 @@ mod tests {
         let n = charge_note(State::Limited(80), Some(0.9)).unwrap();
         assert!(n.text.starts_with("Charging stops at 80%"));
         assert_eq!(n.action, Some(Action::ChargeFull));
+    }
+
+    #[test]
+    fn speaks_turkish() {
+        crate::lang::here(true);
+        let now = 1_800_000_000;
+        let h = History {
+            sessions: vec![s(now - 86_400, 8.0, Wake::Device("USB Root Hub".into()), Some((98.0, 96.0)))],
+            ..Default::default()
+        };
+        let v = build(&h, now, true);
+        assert_eq!(v.status(), "Bakılması gereken 1 şey var");
+        assert_eq!(v.issues[0].title, "USB uyandırmaları");
+        assert!(v.issues[0].body.starts_with("Fare ya da klavye bilgisayarı 1 kez"), "{}", v.issues[0].body);
+        assert_eq!(v.last.as_ref().unwrap().battery, "%98 → %96");
+        assert_eq!(time::human_duration(8 * 3600 + 5 * 60), "8 sa 05 dk");
+        let n = charge_note(crate::charge::State::Limited(80), None).unwrap();
+        assert!(n.text.starts_with("Prizdeyken şarj %80"));
+        assert_eq!(Action::BatteryApps.label(), "Pili ne tüketti?");
+        crate::lang::here(false);
+        assert_eq!(v.status(), "1 thing needs attention");
     }
 
     #[test]
