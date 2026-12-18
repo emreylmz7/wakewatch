@@ -114,7 +114,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         return result;
     }
     match msg {
-        WM_TIMER if wparam == TIMER_SAMPLE => sample("sample", Vec::new()),
+        WM_TIMER if wparam == TIMER_SAMPLE => {
+            sample("sample", Vec::new());
+            ui::check_trip();
+        }
         WM_TIMER if wparam == lidguard::TIMER_LID => lidguard::tick(hwnd),
         WM_POWERBROADCAST => match wparam {
             PBT_APMSUSPEND => {

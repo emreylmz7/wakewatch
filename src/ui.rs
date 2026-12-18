@@ -47,6 +47,7 @@ const WIDTH: f32 = 380.0;
 enum Click {
     OpenPopup,
     OpenFile(PathBuf),
+    Run(Action),
 }
 
 struct Tray {
@@ -86,8 +87,15 @@ static LOADED: Mutex<Option<(History, bool)>> = Mutex::new(None);
 enum JobResult {
     Page(Action, Option<Page>),
     Charge(Option<u8>, Result<u8, Option<String>>),
+    /// "Charge to 100% once" started: until when.
+    Trip(Result<i64, Option<String>>),
+    /// The trip ended and we tried to stop at 80% again (`None`: no helper,
+    /// so it needs a click).
+    TripEnded(Option<Result<u8, Option<String>>>),
 }
-static JOB: Mutex<Option<JobResult>> = Mutex::new(None);
+static JOB: Mutex<Vec<JobResult>> = Mutex::new(Vec::new());
+/// When we last tried to end a trip, so a failure is not retried every 30 s.
+static TRIP_TRIED: Mutex<i64> = Mutex::new(0);
 
 /// Borrow the state briefly. Never call into Windows while holding it:
 /// Windows may call straight back into our window procedures.
@@ -395,6 +403,13 @@ fn run_action(action: Action) {
                 refresh();
             }
         }
+        Action::ChargeOnce => {
+            let o = owner as isize;
+            std::thread::spawn(move || {
+                let r = crate::charge::charge_once(o as HWND);
+                finish(o, JobResult::Trip(r));
+            });
+        }
         Action::StopAt80 | Action::ChargeFull => {
             let limit = (action == Action::StopAt80).then_some(crate::charge::LIMIT);
             let o = owner as isize;
@@ -463,13 +478,39 @@ fn run_action(action: Action) {
 /// Hand a finished job to the window thread.
 fn finish(owner: isize, r: JobResult) {
     if let Ok(mut slot) = JOB.lock() {
-        *slot = Some(r);
+        slot.push(r);
     }
     unsafe { PostMessageW(owner as HWND, WM_JOB, 0, 0) };
 }
 
 fn on_job() {
-    let Some(r) = JOB.lock().ok().and_then(|mut s| s.take()) else { return };
+    let jobs: Vec<JobResult> = JOB.lock().map(|mut s| s.drain(..).collect()).unwrap_or_default();
+    for r in jobs {
+        on_one_job(r);
+    }
+}
+
+/// After the trip day, stop at 80% again (called every 30 s by the recorder).
+pub fn check_trip() {
+    if crate::charge::state() != crate::charge::State::TripOver {
+        return;
+    }
+    let now = time::unix_now();
+    match TRIP_TRIED.lock() {
+        Ok(mut t) if now - *t >= 3600 => *t = now,
+        _ => return,
+    }
+    let Some(o) = with(|t| t.owner as isize) else { return };
+    std::thread::spawn(move || {
+        let r = match crate::charge::set_quietly(Some(crate::charge::LIMIT)) {
+            Err(None) => None,
+            other => Some(other),
+        };
+        finish(o, JobResult::TripEnded(r));
+    });
+}
+
+fn on_one_job(r: JobResult) {
     match r {
         JobResult::Page(action, page) => {
             let still_waiting = with(|t| t.waiting.take() == Some(action)).unwrap_or(false);
@@ -508,6 +549,44 @@ fn on_job() {
                 ),
                 Err(None) => return,
                 Err(Some(e)) => balloon(tr!("Couldn't change the charge limit", "Şarj sınırı değiştirilemedi"), &e, Click::OpenPopup),
+            }
+            refresh();
+        }
+        JobResult::Trip(r) => {
+            match r {
+                Ok(until) => {
+                    let when = format!("{} {}", view::day_month(until), time::local_hm(until));
+                    balloon(
+                        tr!("Full charge for your trip", "Yol için tam şarj"),
+                        &trf!(
+                            "The battery charges to 100% now. On {when}, it stops at 80% again by itself.",
+                            "Pil şimdi %100'e kadar dolacak. {when} tarihinde sınır kendiliğinden yine %80 olacak."
+                        ),
+                        Click::OpenPopup,
+                    )
+                }
+                Err(None) => return,
+                Err(Some(e)) => balloon(tr!("Couldn't change the charge limit", "Şarj sınırı değiştirilemedi"), &e, Click::OpenPopup),
+            }
+            refresh();
+        }
+        JobResult::TripEnded(r) => {
+            match r {
+                Some(Ok(_)) => balloon(
+                    tr!("Back to stopping at 80%", "Şarj yine %80'de duracak"),
+                    tr!("The one-time full charge is over.", "Bir kerelik tam şarj bitti."),
+                    Click::OpenPopup,
+                ),
+                None => balloon(
+                    tr!("The one-time full charge is over", "Bir kerelik tam şarj bitti"),
+                    tr!("Click to stop charging at 80% again.", "Şarjı yine %80'de durdurmak için tıkla."),
+                    Click::Run(Action::StopAt80),
+                ),
+                Some(Err(e)) => balloon(
+                    tr!("Couldn't change the charge limit", "Şarj sınırı değiştirilemedi"),
+                    &e.unwrap_or_default(),
+                    Click::OpenPopup,
+                ),
             }
             refresh();
         }
@@ -1414,6 +1493,7 @@ pub fn handle(owner: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
                 WM_CONTEXTMENU => show_menu(owner, x, y),
                 NIN_BALLOONUSERCLICK => match with(|t| t.balloon_click.take()).flatten() {
                     Some(Click::OpenFile(p)) => winutil::open(&p.display().to_string()),
+                    Some(Click::Run(a)) => run_action(a),
                     Some(Click::OpenPopup) | None => show_popup(true),
                 },
                 _ => {}

@@ -26,6 +26,8 @@ pub enum Action {
     StopAt80,
     /// Charge to 100% again (asks for admin).
     ChargeFull,
+    /// Charge to 100% for a day, then stop at 80% again.
+    ChargeOnce,
     /// Which apps used the battery (asks for admin).
     BatteryApps,
     /// Back from a page to the main view.
@@ -52,6 +54,7 @@ impl Action {
             Action::WhyAwake => tr!("Why won't it sleep?", "Neden uyumuyor?"),
             Action::StopAt80 => tr!("Stop at 80%", "%80'de durdur"),
             Action::ChargeFull => tr!("Charge to 100%", "%100'e kadar şarj et"),
+            Action::ChargeOnce => tr!("Charge to 100% once", "Bir kereliğine %100'e şarj et"),
             Action::BatteryApps => tr!("What used the battery?", "Pili ne tüketti?"),
             Action::Back => tr!("Back", "Geri"),
             Action::OpenText => tr!("Open as text", "Metin olarak aç"),
@@ -217,14 +220,33 @@ pub struct ChargeNote {
 /// the plugged-in time lately the battery sat at 100%.
 pub fn charge_note(state: crate::charge::State, plugged_full: Option<f64>) -> Option<ChargeNote> {
     use crate::charge::State;
-    if let State::Limited(p) = state {
-        return Some(ChargeNote {
-            text: trf!(
-                "Charging stops at {p}% while plugged in, to slow wear.",
-                "Prizdeyken şarj %{p} olunca duruyor; pil daha yavaş yıpranır."
-            ),
-            action: Some(Action::ChargeFull),
-        });
+    match state {
+        State::Limited(p) => {
+            return Some(ChargeNote {
+                text: trf!(
+                    "Charging stops at {p}% while plugged in, to slow wear.",
+                    "Prizdeyken şarj %{p} olunca duruyor; pil daha yavaş yıpranır."
+                ),
+                action: Some(Action::ChargeOnce),
+            });
+        }
+        State::FullUntil(until) => {
+            let when = format!("{} {}", day_month(until), time::local_hm(until));
+            return Some(ChargeNote {
+                text: trf!(
+                    "Charging to 100% for your trip. It stops at 80% again on {when}.",
+                    "Yol için %100'e kadar şarj oluyor. %80 sınırı {when} tarihinde kendiliğinden geri gelecek."
+                ),
+                action: Some(Action::StopAt80),
+            });
+        }
+        State::TripOver => {
+            return Some(ChargeNote {
+                text: tr!("The one-time full charge is over.", "Bir kerelik tam şarj bitti.").into(),
+                action: Some(Action::StopAt80),
+            });
+        }
+        _ => {}
     }
     let share = plugged_full.filter(|&s| s >= 0.3)?;
     let how = if share >= 0.75 {
@@ -315,7 +337,7 @@ fn day(ts: i64) -> String {
     s.rsplit_once(' ').map(|(d, _)| d.to_owned()).unwrap_or(s)
 }
 
-fn day_month(ts: i64) -> String {
+pub(crate) fn day_month(ts: i64) -> String {
     day(ts).split_once(' ').map(|(_, dm)| dm.to_owned()).unwrap_or_default()
 }
 
@@ -644,7 +666,11 @@ mod tests {
         assert_eq!(charge_note(State::Unsupported, Some(0.9)).unwrap().action, None);
         let n = charge_note(State::Limited(80), Some(0.9)).unwrap();
         assert!(n.text.starts_with("Charging stops at 80%"));
-        assert_eq!(n.action, Some(Action::ChargeFull));
+        assert_eq!(n.action, Some(Action::ChargeOnce));
+        let n = charge_note(State::FullUntil(1_800_000_000), None).unwrap();
+        assert!(n.text.starts_with("Charging to 100% for your trip. It stops at 80% again on "), "{}", n.text);
+        assert_eq!(n.action, Some(Action::StopAt80));
+        assert_eq!(charge_note(State::TripOver, None).unwrap().action, Some(Action::StopAt80));
     }
 
     #[test]

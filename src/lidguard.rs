@@ -3,7 +3,8 @@
 //! The "hot bag" happens two ways: the PC never went to sleep when the lid
 //! closed (a program held it awake, or the lid is set to "Do nothing"), or it
 //! slept and something woke it up in the bag. Either way, once it has been
-//! awake with the lid closed for a while, we hibernate it. Hibernate rather
+//! awake with the lid closed for a while, we hibernate it. After a wake with
+//! the lid closed and nobody touching it, we step in sooner. Hibernate rather
 //! than sleep: it uses no battery and it cannot crash in its sleep.
 //!
 //! Plugged in, nothing happens: a closed lid with an external screen is normal.
@@ -34,6 +35,10 @@ const TICK_MS: u32 = 15_000;
 const GRACE_SECS: i64 = 120;
 /// The lid is set to "Do nothing": give a longer while before stepping in.
 const GRACE_DO_NOTHING_SECS: i64 = 300;
+/// Woke up with the lid closed and nobody has touched it: no need to wait long.
+const GRACE_WOKE_SECS: i64 = 45;
+/// Input this soon after the wake is the bump that woke it, not a person.
+const WAKE_INPUT_SECS: i64 = 5;
 /// Never act twice within this time (e.g. if hibernate keeps failing).
 const COOLDOWN_SECS: i64 = 300;
 
@@ -59,10 +64,13 @@ pub struct State {
     /// Windows has told us the lid state at least once (it does so right
     /// after we register).
     pub known: bool,
+    /// The clock started at a wake with the lid already closed.
+    pub woke_closed: bool,
 }
 
-/// Decide whether to step in now. Pure, so it can be tested.
-pub fn should_act(st: &State, now: i64, on_battery: bool, action: LidAction) -> bool {
+/// Decide whether to step in now. `last_input` is when a key or the mouse
+/// was last used. Pure, so it can be tested.
+pub fn should_act(st: &State, now: i64, on_battery: bool, action: LidAction, last_input: i64) -> bool {
     let Some(since) = st.awake_closed_since else { return false };
     if !st.lid_closed || !on_battery {
         return false;
@@ -70,8 +78,27 @@ pub fn should_act(st: &State, now: i64, on_battery: bool, action: LidAction) -> 
     if st.last_action.is_some_and(|t| now - t < COOLDOWN_SECS) {
         return false;
     }
-    let grace = if action == LidAction::DoNothing { GRACE_DO_NOTHING_SECS } else { GRACE_SECS };
+    let untouched = last_input <= since + WAKE_INPUT_SECS;
+    let grace = if action == LidAction::DoNothing {
+        GRACE_DO_NOTHING_SECS
+    } else if st.woke_closed && untouched {
+        GRACE_WOKE_SECS
+    } else {
+        GRACE_SECS
+    };
     now - since >= grace
+}
+
+/// When a key or the mouse was last used, in Unix seconds.
+fn last_input(now: i64) -> i64 {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    if unsafe { GetLastInputInfo(&mut info) } == 0 {
+        return 0;
+    }
+    // Both counters are milliseconds since boot; the 32-bit one wraps.
+    let idle_ms = (unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() }).wrapping_sub(info.dwTime);
+    now - i64::from(idle_ms / 1000)
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -80,6 +107,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     last_action: None,
     pending_report: None,
     known: false,
+    woke_closed: false,
 });
 
 /// On unless the user turned it off from the tray menu.
@@ -145,6 +173,9 @@ pub fn on_setting_change(hwnd: HWND, lparam: isize) -> Option<bool> {
         let changed = !st.known || st.lid_closed == open;
         st.known = true;
         st.lid_closed = !open;
+        if open || st.awake_closed_since.is_none() {
+            st.woke_closed = false;
+        }
         st.awake_closed_since = if open { None } else { st.awake_closed_since.or(Some(now)) };
         changed
     };
@@ -173,6 +204,7 @@ pub fn on_resume(hwnd: HWND) {
         .map(|mut st| {
             if st.lid_closed {
                 st.awake_closed_since = Some(time::unix_now());
+                st.woke_closed = true;
             }
             st.lid_closed
         })
@@ -223,7 +255,7 @@ pub fn tick(hwnd: HWND) {
     let power = sys::power();
     let on_battery = power.ac == Some(false);
     let action = lid_action();
-    if !should_act(&st, now, on_battery, action) {
+    if !should_act(&st, now, on_battery, action, last_input(now)) {
         return;
     }
     let since = st.awake_closed_since.unwrap_or(now);
@@ -254,24 +286,35 @@ mod tests {
 
     #[test]
     fn waits_for_grace() {
-        assert!(!should_act(&closed(1000), 1000 + 60, true, LidAction::Sleep));
-        assert!(should_act(&closed(1000), 1000 + 120, true, LidAction::Sleep));
-        assert!(!should_act(&closed(1000), 1000 + 200, true, LidAction::DoNothing));
-        assert!(should_act(&closed(1000), 1000 + 300, true, LidAction::DoNothing));
+        assert!(!should_act(&closed(1000), 1000 + 60, true, LidAction::Sleep, 0));
+        assert!(should_act(&closed(1000), 1000 + 120, true, LidAction::Sleep, 0));
+        assert!(!should_act(&closed(1000), 1000 + 200, true, LidAction::DoNothing, 0));
+        assert!(should_act(&closed(1000), 1000 + 300, true, LidAction::DoNothing, 0));
+    }
+
+    #[test]
+    fn sooner_after_an_untouched_wake() {
+        let woke = State { woke_closed: true, ..closed(1000) };
+        assert!(!should_act(&woke, 1000 + 30, true, LidAction::Hibernate, 0));
+        assert!(should_act(&woke, 1000 + 45, true, LidAction::Hibernate, 0));
+        // Touched since the wake: the usual wait.
+        assert!(should_act(&woke, 1000 + 45, true, LidAction::Hibernate, 1003));
+        assert!(!should_act(&woke, 1000 + 70, true, LidAction::Hibernate, 1020));
+        assert!(should_act(&woke, 1000 + 120, true, LidAction::Hibernate, 1020));
     }
 
     #[test]
     fn never_when_plugged_in_or_open() {
-        assert!(!should_act(&closed(0), 10_000, false, LidAction::Sleep));
+        assert!(!should_act(&closed(0), 10_000, false, LidAction::Sleep, 0));
         let open = State { lid_closed: false, ..closed(0) };
-        assert!(!should_act(&open, 10_000, true, LidAction::Sleep));
-        assert!(!should_act(&State::default(), 10_000, true, LidAction::Sleep));
+        assert!(!should_act(&open, 10_000, true, LidAction::Sleep, 0));
+        assert!(!should_act(&State::default(), 10_000, true, LidAction::Sleep, 0));
     }
 
     #[test]
     fn cooldown() {
         let st = State { last_action: Some(9_900), ..closed(0) };
-        assert!(!should_act(&st, 10_000, true, LidAction::Sleep));
-        assert!(should_act(&st, 9_900 + COOLDOWN_SECS, true, LidAction::Sleep));
+        assert!(!should_act(&st, 10_000, true, LidAction::Sleep, 0));
+        assert!(should_act(&st, 9_900 + COOLDOWN_SECS, true, LidAction::Sleep, 0));
     }
 }

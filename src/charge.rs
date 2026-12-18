@@ -41,7 +41,15 @@ pub enum State {
     Full,
     /// Stops at this percentage.
     Limited(u8),
+    /// Charging to 100% for a trip, until this time; then back to the limit.
+    FullUntil(i64),
+    /// The trip is over but the limit is not back yet.
+    TripOver,
 }
+
+/// How long "Charge to 100% once" lasts.
+pub const TRIP_SECS: i64 = 24 * 3600;
+const TRIP_KEY: &str = "charge_trip_until";
 
 pub fn address_for(board: &str) -> Option<u8> {
     let code = board.trim().strip_prefix("MS-")?;
@@ -72,10 +80,22 @@ pub fn state() -> State {
     if address().is_none() {
         return State::Unsupported;
     }
-    match paths::setting("charge_limit").and_then(|v| v.parse::<u8>().ok()) {
-        Some(p) if (50..100).contains(&p) => State::Limited(p),
+    let trip = paths::setting(TRIP_KEY).and_then(|v| v.parse::<i64>().ok());
+    match (paths::setting("charge_limit").and_then(|v| v.parse::<u8>().ok()), trip) {
+        (Some(p), _) if (50..100).contains(&p) => State::Limited(p),
+        (_, Some(until)) if crate::time::unix_now() < until => State::FullUntil(until),
+        (_, Some(_)) => State::TripOver,
         _ => State::Full,
     }
+}
+
+/// Charge to 100% for [`TRIP_SECS`], then stop at the limit again.
+pub fn charge_once(owner: HWND) -> Result<i64, Option<String>> {
+    set(owner, None)?;
+    let until = crate::time::unix_now() + TRIP_SECS;
+    paths::set_setting(TRIP_KEY, &until.to_string());
+    journal::write("charge_limit", &[("trip_until", until.to_string())]);
+    Ok(until)
 }
 
 fn base64(bytes: &[u8]) -> String {
@@ -145,11 +165,22 @@ pub fn apply_elevated(limit: Option<u8>, out: &std::path::Path) -> i32 {
 /// is set up, else behind a UAC prompt. `Ok` carries the limit now set (100
 /// for none); `Err(None)` means the UAC prompt was declined.
 pub fn set(owner: HWND, limit: Option<u8>) -> Result<u8, Option<String>> {
+    set_with(owner, limit, true)
+}
+
+/// Like [`set`], but never asks for admin: `Err(None)` when only a prompt
+/// would do (no helper). For changes nobody clicked on just now.
+pub fn set_quietly(limit: Option<u8>) -> Result<u8, Option<String>> {
+    set_with(std::ptr::null_mut(), limit, false)
+}
+
+fn set_with(owner: HWND, limit: Option<u8>, may_prompt: bool) -> Result<u8, Option<String>> {
     let addr = address().ok_or_else(|| Some(crate::tr!("This laptop is not supported.", "Bu laptop desteklenmiyor.").to_owned()))?;
     let pct = limit.unwrap_or(100);
     let job = if limit.is_some() { "charge-80" } else { "charge-full" };
     let (exit, out) = match crate::helper::run(job) {
         Some(code) => (code as u32, crate::helper::out_dir().join("charge.txt")),
+        None if !may_prompt => return Err(None),
         None => {
             let out = paths::data_dir().join("charge-limit.txt");
             let _ = std::fs::create_dir_all(paths::data_dir());
@@ -173,6 +204,8 @@ pub fn set(owner: HWND, limit: Option<u8>) -> Result<u8, Option<String>> {
         return Err(Some(field("error=").unwrap_or_else(|| crate::tr!("The firmware did not take the new value.", "Donanım yeni değeri almadı.").to_owned())));
     }
     paths::set_setting("charge_limit", &limit.map_or("off".to_owned(), |p| p.to_string()));
+    // Any change by hand ends a trip; `charge_once` starts a new one after this.
+    paths::set_setting(TRIP_KEY, "");
     Ok(pct)
 }
 

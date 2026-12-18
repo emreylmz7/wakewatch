@@ -64,7 +64,7 @@ Untick it to remove all of it. `wakewatch install` refreshes the admin copy afte
 
 ## Charge limit (MSI laptops)
 
-A battery that sits at 100% while plugged in wears faster. When it has been at 100% for a good part of the plugged-in time lately, the Battery section says so. On MSI laptops it offers **Stop at 80%** (also in the tray menu as *Stop charging at 80%*): Wakewatch sets the same firmware limit MSI Center does, through `MSI_ACPI.Get_Data` / `Set_Data`, after a UAC prompt, and reads the value back to make sure it took. **Charge to 100%** undoes it, for example before a long trip.
+A battery that sits at 100% while plugged in wears faster. When it has been at 100% for a good part of the plugged-in time lately, the Battery section says so. On MSI laptops it offers **Stop at 80%** (also in the tray menu as *Stop charging at 80%*): Wakewatch sets the same firmware limit MSI Center does, through `MSI_ACPI.Get_Data` / `Set_Data`, after a UAC prompt, and reads the value back to make sure it took. **Charge to 100% once** is for a long trip: it charges fully for a day, then Wakewatch puts the 80% limit back by itself (without a prompt when the helper below is set up; otherwise a notification asks you to click). Unticking *Stop charging at 80%* in the tray menu turns the limit off for good.
 
 It only does this on boards the Linux [msi-ec](https://github.com/BeardOverflow/msi-ec) driver lists with a known charge-limit address, and only if the current value looks like a charge limit. On other laptops it points to the maker's own app instead.
 
@@ -77,6 +77,7 @@ It follows the Windows light or dark theme. After a sleep that went wrong (fast 
 On battery with the lid closed, a laptop should not be awake. When it is (it never went to sleep, or something woke it in the bag), Wakewatch hibernates it:
 
 - after 2 minutes awake with the lid closed, or 5 minutes if the lid is set to "Do nothing";
+- sooner, after about 45 seconds, when it woke up with the lid closed and nobody has touched a key or the mouse since;
 - with wake-up events off for that hibernate, so a bump of the mouse cannot wake it again (your normal wake settings do not change);
 - only on battery: plugged in, a closed lid with an external screen is normal.
 
