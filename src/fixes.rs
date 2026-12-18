@@ -1,0 +1,194 @@
+//! "Why won't it sleep?" and the one-click fixes. Reading what keeps the PC
+//! awake and changing what may wake it both need admin rights, so each of
+//! these asks Windows for permission (the UAC prompt) and nothing more.
+
+use crate::history::History;
+use crate::{paths, winutil};
+use std::fmt::Write;
+use std::path::PathBuf;
+use windows_sys::Win32::Foundation::HWND;
+
+/// Devices Windows lets wake the PC (works without admin).
+pub fn wake_armed() -> Vec<String> {
+    winutil::run("powercfg", &["/devicequery", "wake_armed"])
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("NONE"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A mouse or keyboard, in English or the local Windows language.
+pub fn is_input_device(name: &str) -> bool {
+    let n = name.to_lowercase();
+    ["mouse", "keyboard", "hid", "fare", "klavye", "maus", "tastatur", "souris", "clavier", "teclado", "ratón"]
+        .iter()
+        .any(|w| n.contains(w))
+}
+
+pub fn input_devices_armed() -> Vec<String> {
+    wake_armed().into_iter().filter(|d| is_input_device(d)).collect()
+}
+
+fn quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', ""))
+}
+
+/// Stop mice and keyboards from waking the PC. Returns the devices changed,
+/// or `None` when the user said no at the UAC prompt.
+pub fn turn_off_input_wake(owner: HWND) -> Option<Vec<String>> {
+    let devices = input_devices_armed();
+    if devices.is_empty() {
+        return Some(devices);
+    }
+    let cmd = devices
+        .iter()
+        .map(|d| format!("powercfg /devicedisablewake {}", quote(d)))
+        .collect::<Vec<_>>()
+        .join(" & ");
+    winutil::run_elevated(owner, "cmd.exe", &format!("/c {cmd}"))?;
+    let still = input_devices_armed();
+    Some(devices.into_iter().filter(|d| !still.contains(d)).collect())
+}
+
+/// powercfg prints "[DRIVER] name" / "[PROCESS] path" followed by a reason line.
+fn parse_requests(raw: &str) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let mut section = String::new();
+    let mut lines = raw.lines().map(str::trim).peekable();
+    while let Some(line) = lines.next() {
+        if line.ends_with(':') && line.chars().all(|c| c.is_ascii_uppercase() || c == ':') {
+            section = line.trim_end_matches(':').to_owned();
+        } else if line.starts_with('[') {
+            let who = match line.split_once(']') {
+                Some((_, rest)) => rest.trim(),
+                None => line,
+            };
+            // Show "chrome.exe", not "\Device\HarddiskVolume3\...\chrome.exe".
+            let who = who.rsplit('\\').next().unwrap_or(who).to_owned();
+            let why = match lines.peek() {
+                Some(next) if !next.is_empty() && !next.starts_with('[') && !next.ends_with(':') => {
+                    lines.next().unwrap_or_default().to_owned()
+                }
+                _ => String::new(),
+            };
+            out.push((section.clone(), who, why));
+        }
+    }
+    out
+}
+
+fn section_meaning(s: &str) -> &'static str {
+    match s {
+        "DISPLAY" => "keeps the screen on",
+        "SYSTEM" => "keeps the PC from sleeping",
+        "AWAYMODE" => "keeps the PC in away mode",
+        "EXECUTION" => "keeps a program running",
+        "PERFBOOST" => "keeps performance up",
+        "ACTIVELOCKSCREEN" => "keeps the lock screen on",
+        _ => "keeps the PC awake",
+    }
+}
+
+/// Ask Windows what keeps the PC awake and what may wake it, and write a
+/// plain-English report. `None` when the user said no at the UAC prompt.
+pub fn why_awake(owner: HWND, history: Option<&History>) -> Option<PathBuf> {
+    let dir = paths::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let requests = dir.join("powercfg-requests.txt");
+    let timers = dir.join("powercfg-waketimers.txt");
+    let cmd = format!(
+        "/c powercfg /requests > {} 2>&1 & powercfg /waketimers > {} 2>&1",
+        quote(&requests.display().to_string()),
+        quote(&timers.display().to_string())
+    );
+    winutil::run_elevated(owner, "cmd.exe", &cmd)?;
+    let read = |p: &PathBuf| std::fs::read(p).map(|b| winutil::decode_console(&b)).unwrap_or_default();
+    let (req_raw, timer_raw) = (read(&requests), read(&timers));
+    let _ = std::fs::remove_file(&requests);
+    let _ = std::fs::remove_file(&timers);
+
+    let mut o = String::new();
+    let _ = writeln!(o, "WHY WON'T IT SLEEP?\n===================\n");
+    let _ = writeln!(o, "1. Right now, these keep the PC awake");
+    let _ = writeln!(o, "   (the screen or the PC cannot sleep while they are here)\n");
+    let reqs = parse_requests(&req_raw);
+    if reqs.is_empty() {
+        let _ = writeln!(o, "   Nothing. Windows is free to sleep.\n");
+    } else {
+        for (section, who, why) in &reqs {
+            let _ = writeln!(o, "   - {who}: {}", section_meaning(section));
+            if !why.is_empty() {
+                let _ = writeln!(o, "     {why}");
+            }
+        }
+        let _ = writeln!(o, "\n   Common causes: a video or music tab, a call app, a game,");
+        let _ = writeln!(o, "   or a file being shared. Closing it lets the PC sleep again.\n");
+    }
+
+    let _ = writeln!(o, "2. These devices may wake the PC from sleep\n");
+    let armed = wake_armed();
+    if armed.is_empty() {
+        let _ = writeln!(o, "   None.\n");
+    } else {
+        for d in &armed {
+            let note = if is_input_device(d) {
+                "a bump of the mouse in a bag can wake it"
+            } else if d.to_lowercase().contains("ethernet") || d.contains("GbE") || d.contains("Wi") {
+                "network traffic can wake it (only when a cable is plugged in)"
+            } else {
+                ""
+            };
+            if note.is_empty() {
+                let _ = writeln!(o, "   - {d}");
+            } else {
+                let _ = writeln!(o, "   - {d}: {note}");
+            }
+        }
+        let _ = writeln!(o);
+    }
+
+    let _ = writeln!(o, "3. Wake timers (programs that asked Windows to wake the PC later)\n");
+    let timer_lines: Vec<&str> = timer_raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if timer_lines.len() <= 1 {
+        let _ = writeln!(o, "   None.\n");
+    } else {
+        for l in timer_lines {
+            let _ = writeln!(o, "   {l}");
+        }
+        let _ = writeln!(o);
+    }
+
+    if let Some(h) = history {
+        let _ = writeln!(o, "4. Recent sleeps\n");
+        for line in crate::history::text(h, 14).lines() {
+            let _ = writeln!(o, "   {line}");
+        }
+    }
+
+    let path = dir.join("why-awake.txt");
+    std::fs::write(&path, o).ok()?;
+    Some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_requests() {
+        let raw = "DISPLAY:\r\n[PROCESS] \\Device\\HarddiskVolume3\\Program Files\\Google\\Chrome\\Application\\chrome.exe\r\nVideo Wake Lock\r\n\r\nSYSTEM:\r\n[DRIVER] Realtek High Definition Audio (HDAUDIO\\FUNC_01)\r\nAn audio stream is currently in use.\r\n\r\nAWAYMODE:\r\nYok.\r\n";
+        let r = parse_requests(raw);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0], ("DISPLAY".into(), "chrome.exe".into(), "Video Wake Lock".into()));
+        assert_eq!(r[1].0, "SYSTEM");
+        assert_eq!(r[1].2, "An audio stream is currently in use.");
+    }
+
+    #[test]
+    fn spots_input_devices() {
+        assert!(is_input_device("HID uyumlu fare (001)"));
+        assert!(is_input_device("HID Klavye Aygıtı"));
+        assert!(!is_input_device("Realtek PCIe GbE Family Controller"));
+    }
+}

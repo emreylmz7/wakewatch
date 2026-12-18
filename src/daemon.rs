@@ -4,20 +4,21 @@
 //! windows, so we create one and never show it.
 
 use crate::report::{self, Previous};
-use crate::{journal, sys, time};
+use crate::{journal, sys, time, ui};
 use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MB_ICONWARNING,
-    MB_OK, MB_SETFOREGROUND, MSG, MessageBoxW, PostQuitMessage, RegisterClassExW, SetTimer,
-    TranslateMessage, WNDCLASSEXW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
+    PostQuitMessage, RegisterClassExW, SetTimer, TranslateMessage, WNDCLASSEXW,
 };
 
 pub const WINDOW_CLASS: &str = "WakewatchRecorder";
 const MUTEX_NAME: &str = "Local\\WakewatchRecorder";
 const SAMPLE_MS: u32 = 30_000;
+const TIMER_SAMPLE: usize = 1;
 
 const WM_DESTROY: u32 = 0x0002;
 const WM_CLOSE: u32 = 0x0010;
@@ -108,11 +109,17 @@ fn end(kind: &str, note: Option<&str>) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if let Some(result) = ui::handle(hwnd, msg, wparam, lparam) {
+        return result;
+    }
     match msg {
-        WM_TIMER => sample("sample", Vec::new()),
+        WM_TIMER if wparam == TIMER_SAMPLE => sample("sample", Vec::new()),
         WM_POWERBROADCAST => match wparam {
             PBT_APMSUSPEND => on_suspend(),
-            PBT_APMRESUMEAUTOMATIC => on_resume(),
+            PBT_APMRESUMEAUTOMATIC => {
+                on_resume();
+                ui::after_wake(hwnd);
+            }
             PBT_APMPOWERSTATUSCHANGE => {
                 let now = sys::power().ac;
                 let changed = STATE.lock().map(|st| st.last_ac != now).unwrap_or(false);
@@ -134,27 +141,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             return 0;
         }
         WM_DESTROY => {
+            ui::shutdown();
             unsafe { PostQuitMessage(0) };
             return 0;
         }
         _ => {}
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-}
-
-fn notify(text: String) {
-    std::thread::spawn(move || {
-        let body = wide(&text);
-        let title = wide("Wakewatch");
-        unsafe {
-            MessageBoxW(
-                std::ptr::null_mut(),
-                body.as_ptr(),
-                title.as_ptr(),
-                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
-            );
-        }
-    });
 }
 
 /// Run until Windows shuts down or `wakewatch stop` closes us.
@@ -168,11 +161,15 @@ pub fn run() -> bool {
         }
     }
 
+    // Draw the tray icon and window sharply on high-DPI screens.
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+
     let boot = sys::boot_ts();
+    let mut crash = None;
     match report::check_previous(boot) {
         Previous::Crash { report, summary } => {
             journal::write("crash_found", &[("report", journal::q(&report.display().to_string()))]);
-            notify(format!("{summary}\n\nReport: {}", report.display()));
+            crash = Some((summary, report));
         }
         Previous::RecorderLost { last_ts } => journal::write(
             "note",
@@ -221,7 +218,11 @@ pub fn run() -> bool {
             journal::write("note", &[("note", journal::q("could not create the hidden window"))]);
             return true;
         }
-        SetTimer(hwnd, 1, SAMPLE_MS, None);
+        SetTimer(hwnd, TIMER_SAMPLE, SAMPLE_MS, None);
+        ui::init(hwnd);
+        if let Some((summary, report)) = crash {
+            ui::crash_found(&summary, report);
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {

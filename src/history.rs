@@ -110,6 +110,8 @@ pub enum Verdict {
 #[derive(Clone, Debug)]
 pub struct Crash {
     pub at: i64,
+    /// 0 when there was no blue screen (the power just went away).
+    pub bugcheck: i64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -305,11 +307,81 @@ pub fn load(max_events: u32) -> History {
     let mut crashes: Vec<Crash> = deaths
         .iter()
         .filter(|x| data_i64(x, "SleepInProgress").unwrap_or(0) != 0)
-        .filter_map(|x| Some(Crash { at: event_time(x)? }))
+        .filter_map(|x| Some(Crash { at: event_time(x)?, bugcheck: data_i64(x, "BugcheckCode").unwrap_or(0) }))
         .collect();
     crashes.sort_by_key(|c| c.at);
 
     History { sessions, crashes, battery_health }
+}
+
+/// The last `n` sleeps as plain text, newest last (used by `wakewatch nights`
+/// and the "Details" link).
+pub fn text(h: &History, n: usize) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    if h.sessions.is_empty() {
+        return "Windows has no sleep or hibernate records yet.\n".into();
+    }
+    let skip = h.sessions.len().saturating_sub(n);
+    for s in &h.sessions[skip..] {
+        let mark = match s.verdict() {
+            Verdict::Good => "  ",
+            Verdict::Warn(_) => "! ",
+            Verdict::Bad(_) => "!!",
+        };
+        let depth = match s.depth {
+            Depth::Sleep => "sleep",
+            Depth::Hibernate => "hibernate",
+        };
+        let battery = match &s.battery {
+            Some(b) => format!(
+                "{:>3.0}% -> {:>3.0}%{}",
+                b.start_pct,
+                b.end_pct,
+                if b.on_battery { "" } else { " (plugged in)" }
+            ),
+            None => "battery: -".into(),
+        };
+        let _ = writeln!(out, 
+            "{mark} {} -> {}  {:>9}  {:<9}  {}",
+            time::local_short(s.start),
+            time::local_hm(s.end),
+            time::human_duration(s.duration()),
+            depth,
+            battery
+        );
+        let mut notes = vec![format!("why: {}", s.reason.as_deref().unwrap_or("-"))];
+        notes.push(format!("woke: {}", s.wake.label()));
+        if let Some(rate) = s.drain_per_hour() {
+            notes.push(format!("{rate:.1}%/h"));
+        }
+        if let Verdict::Warn(t) | Verdict::Bad(t) = s.verdict() {
+            // "woken by ..." would repeat the "woke:" note above.
+            if !t.starts_with("woken by") {
+                notes.push(t);
+            }
+        }
+        let _ = writeln!(out, "     {}", notes.join(" · "));
+    }
+    let first = h.sessions[skip].start;
+    let crashes: Vec<_> = h.crashes.iter().filter(|c| c.at >= first).collect();
+    for c in &crashes {
+        let _ = writeln!(out, "!! {}  the PC died while asleep (Kernel-Power 41)", time::local_short(c.at));
+    }
+    let shown = &h.sessions[skip..];
+    let woken = shown.iter().filter(|s| s.wake.is_unattended()).count();
+    let bad = shown.iter().filter(|s| !matches!(s.verdict(), Verdict::Good)).count();
+    let _ = writeln!(out, 
+        "\n{} sleeps · {} woken by a device or timer · {} with a warning · {} crashes",
+        shown.len(),
+        woken,
+        bad,
+        crashes.len()
+    );
+    if let Some(health) = h.battery_health {
+        let _ = writeln!(out, "Battery health: {health:.0}% of its original capacity");
+    }
+    out
 }
 
 #[cfg(test)]

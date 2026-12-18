@@ -7,6 +7,7 @@
 //! end with a clean shutdown, Wakewatch writes a crash report.
 
 pub mod daemon;
+pub mod fixes;
 pub mod history;
 pub mod install;
 pub mod journal;
@@ -14,5 +15,8 @@ pub mod paths;
 pub mod report;
 pub mod sys;
 pub mod time;
+pub mod ui;
+pub mod view;
+pub mod winutil;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

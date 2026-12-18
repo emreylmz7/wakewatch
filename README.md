@@ -1,13 +1,47 @@
 # Wakewatch
 
-**A tiny flight recorder for Windows laptops.** Your laptop went to sleep and never woke up? Windows only says *"Kernel-Power 41: the system has rebooted without cleanly shutting down first."* Wakewatch tells you what happened before that.
+**How did your laptop sleep?** A small moon next to the clock answers the three questions Windows leaves you to dig out of Event Viewer:
 
-- Writes a short line every 30 seconds and on every power event: sleep, wake, plug, unplug, shutdown.
-- Flushes each line to disk straight away, so the journal survives a hard crash.
-- After a crash, it writes a plain-language report and shows a short notice.
-- About 1 MB of RAM and two ~400 KB programs. No admin rights, no installer, no network.
+- *Why was the battery dead and the bag hot?* Battery lost per hour for every sleep, and a warning when it drained like an awake PC.
+- *Who woke it up at night?* The mouse, a USB device, the network card or a program's wake timer, with a one-click "Turn off".
+- *Why won't it sleep?* One click lists what keeps it awake right now and which devices may wake it.
 
-## What a report looks like
+It reads what Windows already records (Power-Troubleshooter and Kernel-Power events, `powercfg /batteryreport`), so it shows the last weeks of history from the first minute. A small recorder also keeps its own journal and writes a plain-language report when the PC dies in its sleep.
+
+About 2 MB of RAM and two ~500 KB programs. No admin rights to run, no installer, no network. The one-click fixes ask Windows for permission (UAC) each time.
+
+## The window
+
+Click the moon next to the clock (on Windows 11 it may start in the hidden icons area under `^`; drag it onto the taskbar to keep it in sight). The dot on the moon lights up when there is something new to look at.
+
+```
+Wakewatch                                   last 28 days
+• 2 things need attention
+---------------------------------------------------------
+Last sleep
+9 h 13 min
+Fri 18 Dec, 01:03 → 10:16 · hibernate · lid or button
+Battery                                       98% → 96%
+Woke by                                    lid or a key
+---------------------------------------------------------
+Needs attention
+• Died in its sleep twice                        Details
+  27 Nov 12:57 and 28 Nov 19:52. No blue screen:
+  the power was lost while asleep.
+• USB wake-ups                                  Turn off
+  The mouse or keyboard woke the PC 11 times on its own.
+---------------------------------------------------------
+Recent sleeps
+  Fri 18 Dec   01:03 → 10:16    9 h 13 min    98 → 96%
+  Thu 17 Dec   21:15 → 21:17         2 min   100 → 98%
+  Wed 16 Dec   18:50 → 20:00    1 h 10 min  plugged in
+---------------------------------------------------------
+Battery health 60%                  Why won't it sleep?
+```
+
+It follows the Windows light or dark theme. After a sleep that went wrong (fast battery drain, or woken by a device), a short Windows notification says so.
+
+## Crash reports
 
 ```
 # Wakewatch crash report
@@ -41,6 +75,7 @@ It copies both programs to `%LOCALAPPDATA%\Programs\Wakewatch` and starts the re
 
 ```powershell
 wakewatch            # is it running? latest entries, latest crash report
+wakewatch nights 30  # the last 30 sleeps: how long, why, what woke it, battery
 wakewatch log 50     # last 50 journal entries
 wakewatch report     # print the latest crash report
 wakewatch stop       # stop recording (writes a clean "stop" entry)
@@ -48,11 +83,15 @@ wakewatch start
 wakewatch uninstall  # stop and remove from sign-in; your journal is kept
 ```
 
-Files live in `%LOCALAPPDATA%\Wakewatch`: `journal.log` (one JSON object per line, rotated at 5 MB) and `reports\crash-*.md`.
+Files live in `%LOCALAPPDATA%\Wakewatch`: `journal.log` (one JSON object per line, rotated at 5 MB), `reports\crash-*.md`, and the text files the window opens (`sleep-history.txt`, `why-awake.txt`).
 
 ## How it works
 
-`wakewatchd.exe` creates a hidden window, because Windows sends sleep, wake, power and shutdown notices (`WM_POWERBROADCAST`, `WM_ENDSESSION`) to top-level windows. On start it reads the end of the journal. If the last entry is not a clean `shutdown` or `stop`, and Windows has restarted since, the previous session crashed. It then reads the newest Kernel-Power 41 event and writes the report.
+The sleep history comes from the System event log: `Power-Troubleshooter 1` (every resume, with sleep and wake time and the wake source), `Kernel-Power 42` (why it went to sleep) and `Kernel-Power 41` with `SleepInProgress` (died asleep). Battery levels come from `powercfg /batteryreport /xml`, which keeps a charge reading for every suspend and resume. All of this is readable without admin rights.
+
+"Why won't it sleep?" runs `powercfg /requests` and `powercfg /waketimers`, which need admin rights. "Turn off" runs `powercfg /devicedisablewake` for each mouse and keyboard that may wake the PC.
+
+`wakewatchd.exe` creates a hidden window, because Windows sends sleep, wake, power and shutdown notices (`WM_POWERBROADCAST`, `WM_ENDSESSION`) to top-level windows; the same window owns the tray icon. On start it reads the end of the journal. If the last entry is not a clean `shutdown` or `stop`, and Windows has restarted since, the previous session crashed. It then reads the newest Kernel-Power 41 event and writes the report.
 
 ## Limits
 
@@ -66,7 +105,7 @@ Files live in `%LOCALAPPDATA%\Wakewatch`: `journal.log` (one JSON object per lin
 cargo build --release
 ```
 
-Needs Rust 1.85+ (edition 2024). The only dependency is Microsoft's [`windows-sys`](https://crates.io/crates/windows-sys).
+Needs Rust 1.85+ (edition 2024). The only dependency is Microsoft's [`windows-sys`](https://crates.io/crates/windows-sys). The window is drawn with plain Win32 GDI. The tray icons are PNGs in `assets/icons`, drawn by `tools/make_icons.py` (Pillow); building does not need Python.
 
 ## License
 

@@ -1,0 +1,978 @@
+//! The moon next to the clock and the small window it opens.
+//!
+//! Everything here runs on the recorder's window thread. Reading the sleep
+//! history takes a second or two, so that happens on a helper thread, which
+//! posts `WM_DATA` back when it is done.
+
+use crate::history::{self, History, Verdict, Wake};
+use crate::view::{self, Action, Level, View};
+use crate::winutil::{self, wide};
+use crate::{fixes, paths, time};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
+};
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+pub const WM_TRAY: u32 = WM_APP + 1;
+pub const WM_DATA: u32 = WM_APP + 2;
+pub const TIMER_REFRESH: usize = 2;
+pub const TIMER_AFTER_WAKE: usize = 3;
+const TIMER_RETRY_ICON: usize = 4;
+const REFRESH_MS: u32 = 30 * 60 * 1000;
+const POPUP_CLASS: &str = "WakewatchPopup";
+const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
+const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
+const WIDTH: f32 = 380.0;
+
+// ---------------------------------------------------------------- state
+
+enum Click {
+    OpenPopup,
+    OpenFile(PathBuf),
+}
+
+struct Tray {
+    owner: HWND,
+    popup: HWND,
+    icon: HICON,
+    has_icon: bool,
+    taskbar_created: u32,
+    loading: bool,
+    history: Option<History>,
+    view: Option<View>,
+    light: bool,
+    scale: f32,
+    links: Vec<(RECT, Action)>,
+    hidden_at: u64,
+    /// The window got the focus at least once since it was shown. Only then
+    /// does losing the focus close it (Windows may refuse to give it focus).
+    focused: bool,
+    balloon_click: Option<Click>,
+    pending_balloon: Option<(String, String, Click)>,
+}
+
+thread_local! {
+    static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
+}
+
+/// History read on the helper thread, waiting for the window thread.
+static LOADED: Mutex<Option<(History, bool)>> = Mutex::new(None);
+
+/// Borrow the state briefly. Never call into Windows while holding it:
+/// Windows may call straight back into our window procedures.
+fn with<R>(f: impl FnOnce(&mut Tray) -> R) -> Option<R> {
+    TRAY.with(|t| t.try_borrow_mut().ok().and_then(|mut t| t.as_mut().map(f)))
+}
+
+// ---------------------------------------------------------------- saved marks
+
+/// `seen`: problems up to this time were already shown to the user.
+/// `notified`: sleeps up to this time were already announced.
+fn load_marks() -> (i64, Option<i64>) {
+    let text = std::fs::read_to_string(paths::data_dir().join("ui-state.txt")).unwrap_or_default();
+    let get = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('=')?.trim().parse::<i64>().ok())
+    };
+    (get("seen").unwrap_or(0), get("notified"))
+}
+
+fn save_marks(seen: i64, notified: Option<i64>) {
+    let mut s = format!("seen={seen}\n");
+    if let Some(n) = notified {
+        s.push_str(&format!("notified={n}\n"));
+    }
+    let _ = std::fs::create_dir_all(paths::data_dir());
+    let _ = std::fs::write(paths::data_dir().join("ui-state.txt"), s);
+}
+
+// ---------------------------------------------------------------- icon
+
+macro_rules! png {
+    ($v:literal, $s:literal) => {
+        ($v, $s, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/moon-", $v, "-", $s, ".png")) as &[u8])
+    };
+}
+
+static ICONS: [(&str, i32, &[u8]); 24] = [
+    png!("light", 16), png!("light", 20), png!("light", 24), png!("light", 32), png!("light", 40), png!("light", 48),
+    png!("light-dot", 16), png!("light-dot", 20), png!("light-dot", 24), png!("light-dot", 32), png!("light-dot", 40), png!("light-dot", 48),
+    png!("dark", 16), png!("dark", 20), png!("dark", 24), png!("dark", 32), png!("dark", 40), png!("dark", 48),
+    png!("dark-dot", 16), png!("dark-dot", 20), png!("dark-dot", 24), png!("dark-dot", 32), png!("dark-dot", 40), png!("dark-dot", 48),
+];
+
+fn make_icon(owner: HWND, light_taskbar: bool, dot: bool) -> HICON {
+    // A white moon on a dark taskbar, a dark one on a light taskbar.
+    let ink = if light_taskbar { "dark" } else { "light" };
+    let variant = if dot { format!("{ink}-dot") } else { ink.to_owned() };
+    let want = unsafe { GetSystemMetricsForDpiSafe(SM_CXSMICON, GetDpiForWindow(owner)) };
+    let (_, size, bytes) = ICONS
+        .iter()
+        .filter(|(v, _, _)| *v == variant)
+        .find(|(_, s, _)| *s >= want)
+        .or_else(|| ICONS.iter().filter(|(v, _, _)| *v == variant).last())
+        .copied()
+        .unwrap();
+    unsafe { CreateIconFromResourceEx(bytes.as_ptr(), bytes.len() as u32, 1, 0x0003_0000, size, size, LR_DEFAULTCOLOR) }
+}
+
+#[allow(non_snake_case)]
+unsafe fn GetSystemMetricsForDpiSafe(index: SYSTEM_METRICS_INDEX, dpi: u32) -> i32 {
+    let v = unsafe { windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi(index, dpi.max(96)) };
+    if v > 0 { v } else { 16 }
+}
+
+fn copy_into(dst: &mut [u16], s: &str) {
+    let w: Vec<u16> = s.encode_utf16().take(dst.len() - 1).collect();
+    dst[..w.len()].copy_from_slice(&w);
+    dst[w.len()] = 0;
+}
+
+fn base_data(owner: HWND) -> NOTIFYICONDATAW {
+    let mut d: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    d.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    d.hWnd = owner;
+    d.uID = 1;
+    d
+}
+
+/// Add or update the tray icon to match the current view.
+fn update_icon(add: bool) {
+    let Some((owner, light, tip, dot, old)) = with(|t| {
+        let (seen, _) = load_marks();
+        let tip = match &t.view {
+            Some(v) => v.tooltip(),
+            None => "Wakewatch: reading sleep history…".to_owned(),
+        };
+        let dot = t.view.as_ref().is_some_and(|v| v.has_new(seen));
+        (t.owner, winutil::light_theme(), tip, dot, t.icon)
+    }) else {
+        return;
+    };
+    let icon = make_icon(owner, light, dot);
+    let mut d = base_data(owner);
+    d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    d.uCallbackMessage = WM_TRAY;
+    d.hIcon = icon;
+    copy_into(&mut d.szTip, &tip);
+    let ok = unsafe {
+        if add {
+            let ok = Shell_NotifyIconW(NIM_ADD, &d) != 0;
+            if ok {
+                d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+                Shell_NotifyIconW(NIM_SETVERSION, &d);
+            }
+            ok
+        } else {
+            Shell_NotifyIconW(NIM_MODIFY, &d) != 0
+        }
+    };
+    if !old.is_null() {
+        unsafe { DestroyIcon(old) };
+    }
+    let pending = with(|t| {
+        t.icon = icon;
+        if add {
+            t.has_icon = ok;
+        }
+        if t.has_icon { t.pending_balloon.take() } else { None }
+    })
+    .flatten();
+    if add && !ok {
+        unsafe { SetTimer(owner, TIMER_RETRY_ICON, 5_000, None) };
+    }
+    if let Some((title, body, click)) = pending {
+        balloon(&title, &body, click);
+    }
+}
+
+fn balloon(title: &str, body: &str, click: Click) {
+    let Some(ready) = with(|t| t.has_icon) else { return };
+    if !ready {
+        with(|t| t.pending_balloon = Some((title.to_owned(), body.to_owned(), click)));
+        return;
+    }
+    let Some(owner) = with(|t| {
+        t.balloon_click = Some(click);
+        t.owner
+    }) else {
+        return;
+    };
+    let mut d = base_data(owner);
+    d.uFlags = NIF_INFO;
+    d.dwInfoFlags = NIIF_WARNING;
+    copy_into(&mut d.szInfoTitle, title);
+    copy_into(&mut d.szInfo, body);
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
+}
+
+/// Tell the user the recorder found a crash (called once at start).
+pub fn crash_found(summary: &str, report: PathBuf) {
+    balloon("Your PC crashed", summary, Click::OpenFile(report));
+}
+
+// ---------------------------------------------------------------- data
+
+pub fn refresh() {
+    let Some(owner) = with(|t| {
+        if t.loading {
+            return None;
+        }
+        t.loading = true;
+        Some(t.owner as isize)
+    })
+    .flatten() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let h = history::load(400);
+        let armed = !fixes::input_devices_armed().is_empty();
+        if let Ok(mut slot) = LOADED.lock() {
+            *slot = Some((h, armed));
+        }
+        unsafe { PostMessageW(owner as HWND, WM_DATA, 0, 0) };
+    });
+}
+
+/// A short message about a sleep that went wrong, or `None` when it was fine.
+fn sleep_warning(s: &history::Session) -> Option<(String, String)> {
+    if let (Some(rate), Some(b)) = (s.drain_per_hour(), s.battery.as_ref()) {
+        if !matches!(s.verdict(), Verdict::Good) && !s.wake.is_unattended() {
+            let _ = rate;
+            return Some((
+                "Battery drained while asleep".into(),
+                format!(
+                    "Lost {:.0}% in {} ({} → {}). It was probably awake, not sleeping.",
+                    b.start_pct - b.end_pct,
+                    time::human_duration(s.duration()),
+                    time::local_hm(s.start),
+                    time::local_hm(s.end)
+                ),
+            ));
+        }
+    }
+    if s.wake.is_unattended() {
+        let who = match &s.wake {
+            Wake::Device(t) if t.contains("USB") => "The mouse or keyboard".to_owned(),
+            other => other.label(),
+        };
+        return Some(("Woken up on its own".into(), format!("{who} woke the PC at {}.", time::local_hm(s.end))));
+    }
+    None
+}
+
+fn on_data() {
+    let Some((h, armed)) = LOADED.lock().ok().and_then(|mut s| s.take()) else { return };
+    let now = time::unix_now();
+    let v = view::build(&h, now, armed);
+    let newest = h.sessions.last().map(|s| s.end);
+    let (seen, notified) = load_marks();
+    // Announce the newest problem sleep we have not announced yet. On the
+    // very first run, start from now instead of announcing old history.
+    let warning = match notified {
+        Some(n) => h.sessions.iter().rev().filter(|s| s.end > n).find_map(sleep_warning),
+        None => None,
+    };
+    if newest.is_some() {
+        save_marks(seen, newest.max(notified));
+    }
+    let visible = with(|t| {
+        t.loading = false;
+        t.history = Some(h);
+        t.view = Some(v);
+        unsafe { IsWindowVisible(t.popup) != 0 }
+    })
+    .unwrap_or(false);
+    update_icon(false);
+    if visible {
+        show_popup(false);
+    }
+    if let Some((title, body)) = warning {
+        balloon(&title, &body, Click::OpenPopup);
+    }
+}
+
+// ---------------------------------------------------------------- actions
+
+fn open_details() {
+    let Some(text) = with(|t| t.history.as_ref().map(|h| history::text(h, 300))).flatten() else { return };
+    let path = paths::data_dir().join("sleep-history.txt");
+    let header = "SLEEP HISTORY (from Windows logs, newest last)\n\
+        ==============================================\n\
+        !  = needs a look,  !! = a real problem\n\
+        why  = what sent it to sleep, woke = what woke it up\n\
+        %/h  = battery lost per hour while asleep on battery\n\n";
+    if std::fs::write(&path, format!("{header}{text}")).is_ok() {
+        winutil::open(&path.display().to_string());
+    }
+}
+
+fn run_action(action: Action) {
+    let Some(owner) = with(|t| t.owner) else { return };
+    match action {
+        Action::Details => open_details(),
+        Action::TurnOffUsbWake => {
+            if let Some(changed) = fixes::turn_off_input_wake(owner) {
+                let body = if changed.is_empty() {
+                    "Nothing changed. Windows may have refused; try again.".to_owned()
+                } else {
+                    format!(
+                        "{} can no longer wake the PC. The lid and the power button still do.",
+                        changed.join(", ")
+                    )
+                };
+                balloon("USB wake-ups turned off", &body, Click::OpenPopup);
+                refresh();
+            }
+        }
+        Action::WhyAwake => {
+            // A clone keeps the state free while the UAC prompt is open.
+            let h = with(|t| t.history.clone()).flatten();
+            if let Some(path) = fixes::why_awake(owner, h.as_ref()) {
+                winutil::open(&path.display().to_string());
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- drawing
+
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    r as u32 | (g as u32) << 8 | (b as u32) << 16
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    bg: COLORREF,
+    text: COLORREF,
+    muted: COLORREF,
+    faint: COLORREF,
+    line: COLORREF,
+    accent: COLORREF,
+    warn: COLORREF,
+    bad: COLORREF,
+    good: COLORREF,
+}
+
+fn palette(light: bool) -> Palette {
+    if light {
+        Palette {
+            bg: rgb(0xf9, 0xf9, 0xf9),
+            text: rgb(0x1b, 0x1b, 0x1b),
+            muted: rgb(0x5f, 0x5f, 0x5f),
+            faint: rgb(0x8a, 0x8a, 0x8a),
+            line: rgb(0xe5, 0xe5, 0xe5),
+            accent: rgb(0x00, 0x5f, 0xb8),
+            warn: rgb(0xc2, 0x7c, 0x0e),
+            bad: rgb(0xc4, 0x2b, 0x1c),
+            good: rgb(0x0f, 0x7b, 0x0f),
+        }
+    } else {
+        Palette {
+            bg: rgb(0x2b, 0x2b, 0x2b),
+            text: rgb(0xff, 0xff, 0xff),
+            muted: rgb(0xc5, 0xc5, 0xc5),
+            faint: rgb(0x9a, 0x9a, 0x9a),
+            line: rgb(0x3d, 0x3d, 0x3d),
+            accent: rgb(0x60, 0xcd, 0xff),
+            warn: rgb(0xf0, 0xa8, 0x30),
+            bad: rgb(0xff, 0x99, 0xa4),
+            good: rgb(0x6c, 0xcb, 0x5f),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Font {
+    Title,
+    Head,
+    Big,
+    Body,
+    BodyBold,
+    Small,
+    Dot,
+}
+
+const FONTS: [(Font, f32, i32); 7] = [
+    (Font::Title, 14.0, 600),
+    (Font::Head, 12.0, 600),
+    (Font::Big, 24.0, 600),
+    (Font::Body, 13.0, 400),
+    (Font::BodyBold, 13.0, 600),
+    (Font::Small, 12.5, 400),
+    (Font::Dot, 9.0, 400),
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Align {
+    Left,
+    Right,
+}
+
+struct Canvas {
+    hdc: HDC,
+    scale: f32,
+    width: i32,
+    pal: Palette,
+    fonts: Vec<HFONT>,
+    draw: bool,
+    links: Vec<(RECT, Action)>,
+}
+
+impl Canvas {
+    fn new(hdc: HDC, scale: f32, width: i32, light: bool, draw: bool) -> Canvas {
+        let face = wide("Segoe UI");
+        let fonts = FONTS
+            .iter()
+            .map(|(_, size, weight)| unsafe {
+                CreateFontW(-((size * scale).round() as i32), 0, 0, 0, *weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr())
+            })
+            .collect();
+        unsafe { SetBkMode(hdc, TRANSPARENT as _) };
+        Canvas { hdc, scale, width, pal: palette(light), fonts, draw, links: Vec::new() }
+    }
+
+    fn px(&self, v: f32) -> i32 {
+        (v * self.scale).round() as i32
+    }
+
+    fn text(&mut self, x: i32, y: i32, w: i32, s: &str, font: Font, color: COLORREF, align: Align, wrap: bool) -> RECT {
+        let ws: Vec<u16> = s.encode_utf16().collect();
+        let flags = DT_NOPREFIX | if wrap { DT_WORDBREAK } else { DT_SINGLELINE };
+        let mut r = RECT { left: x, top: y, right: x + w, bottom: y };
+        unsafe {
+            SelectObject(self.hdc, self.fonts[font as usize]);
+            DrawTextW(self.hdc, ws.as_ptr(), ws.len() as i32, &mut r, flags | DT_CALCRECT);
+        }
+        let tw = (r.right - r.left).min(w);
+        let h = r.bottom - r.top;
+        let mut out = match align {
+            Align::Left => RECT { left: x, top: y, right: x + tw, bottom: y + h },
+            Align::Right => RECT { left: x + w - tw, top: y, right: x + w, bottom: y + h },
+        };
+        if self.draw {
+            let align_flag = if align == Align::Right { DT_RIGHT } else { DT_LEFT };
+            unsafe {
+                SetTextColor(self.hdc, color);
+                DrawTextW(self.hdc, ws.as_ptr(), ws.len() as i32, &mut out, flags | align_flag | DT_END_ELLIPSIS);
+            }
+        }
+        out
+    }
+
+    fn line(&mut self, x1: i32, x2: i32, y: i32) {
+        if self.draw {
+            let r = RECT { left: x1, top: y, right: x2, bottom: y + self.px(1.0).max(1) };
+            unsafe {
+                let b = CreateSolidBrush(self.pal.line);
+                FillRect(self.hdc, &r, b);
+                DeleteObject(b);
+            }
+        }
+    }
+
+    fn link(&mut self, r: RECT, action: Action) {
+        let p = self.px(4.0);
+        self.links.push((RECT { left: r.left - p, top: r.top - p, right: r.right + p, bottom: r.bottom + p }, action));
+    }
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        for f in &self.fonts {
+            unsafe { DeleteObject(*f) };
+        }
+    }
+}
+
+/// A small coloured dot whose centre sits on `y_mid`.
+fn dot(c: &mut Canvas, x: i32, y_mid: i32, color: COLORREF) {
+    let ws: Vec<u16> = "●".encode_utf16().collect();
+    let mut r = RECT { left: 0, top: 0, right: 100, bottom: 0 };
+    unsafe {
+        SelectObject(c.hdc, c.fonts[Font::Dot as usize]);
+        DrawTextW(c.hdc, ws.as_ptr(), 1, &mut r, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
+    }
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let mut at = RECT { left: x, top: y_mid - h / 2, right: x + w, bottom: y_mid - h / 2 + h };
+    if c.draw {
+        unsafe {
+            SetTextColor(c.hdc, color);
+            DrawTextW(c.hdc, ws.as_ptr(), 1, &mut at, DT_SINGLELINE | DT_NOPREFIX);
+        }
+    }
+}
+
+fn mid(r: &RECT) -> i32 {
+    (r.top + r.bottom) / 2
+}
+
+/// Draw (or only measure) the window. Returns its height.
+fn layout(c: &mut Canvas, v: Option<&View>) -> i32 {
+    let pal = c.pal;
+    let pad = c.px(18.0);
+    let w = c.width;
+    let inner = w - 2 * pad;
+    let mut y = c.px(14.0);
+
+    let r = c.text(pad, y, inner, "Wakewatch", Font::Title, pal.text, Align::Left, false);
+    c.text(pad, y + c.px(2.0), inner, &format!("last {} days", view::WINDOW_DAYS), Font::Small, pal.faint, Align::Right, false);
+    y = r.bottom + c.px(4.0);
+
+    let (status, color) = match v {
+        None => ("Reading Windows sleep records…".to_owned(), pal.faint),
+        Some(v) if v.issues.is_empty() => (v.status(), pal.good),
+        Some(v) if v.issues.iter().any(|i| i.level == Level::Bad) => (v.status(), pal.bad),
+        Some(v) => (v.status(), pal.warn),
+    };
+    let r = c.text(pad + c.px(14.0), y, inner, &status, Font::Body, pal.muted, Align::Left, false);
+    dot(c, pad, mid(&r), color);
+    y = r.bottom + c.px(12.0);
+    let Some(v) = v else { return y };
+
+    // Last sleep
+    c.line(0, w, y);
+    y += c.px(12.0);
+    y = c.text(pad, y, inner, "Last sleep", Font::Head, pal.muted, Align::Left, false).bottom + c.px(2.0);
+    match &v.last {
+        None => {
+            y = c.text(pad, y, inner, "Windows has no sleep recorded yet.", Font::Body, pal.muted, Align::Left, true).bottom;
+        }
+        Some(l) => {
+            y = c.text(pad, y, inner, &l.duration, Font::Big, pal.text, Align::Left, false).bottom;
+            y = c.text(pad, y, inner, &l.when, Font::Small, pal.muted, Align::Left, true).bottom + c.px(8.0);
+            for (k, val) in [("Battery", &l.battery), ("Woke by", &l.woke)] {
+                let r = c.text(pad, y, inner, k, Font::Body, pal.muted, Align::Left, false);
+                c.text(pad, y, inner, val, Font::Body, pal.text, Align::Right, false);
+                y = r.bottom + c.px(4.0);
+            }
+        }
+    }
+    y += c.px(8.0);
+
+    // Needs attention
+    if !v.issues.is_empty() {
+        c.line(0, w, y);
+        y += c.px(12.0);
+        y = c.text(pad, y, inner, "Needs attention", Font::Head, pal.muted, Align::Left, false).bottom;
+        let tx = pad + c.px(14.0);
+        for (i, issue) in v.issues.iter().enumerate() {
+            if i > 0 {
+                c.line(tx, w - pad, y);
+            }
+            y += c.px(9.0);
+            let lr = c.text(pad, y, inner, issue.action.label(), Font::Small, pal.accent, Align::Right, false);
+            c.link(lr, issue.action);
+            let tw = inner - c.px(14.0) - (lr.right - lr.left) - c.px(14.0);
+            let t = c.text(tx, y, tw, &issue.title, Font::BodyBold, pal.text, Align::Left, false);
+            let color = if issue.level == Level::Bad { pal.bad } else { pal.warn };
+            dot(c, pad, mid(&t), color);
+            y = c.text(tx, t.bottom + c.px(1.0), tw, &issue.body, Font::Small, pal.muted, Align::Left, true).bottom
+                + c.px(9.0);
+        }
+        y += c.px(3.0);
+    }
+
+    // Recent sleeps
+    if !v.rows.is_empty() {
+        c.line(0, w, y);
+        y += c.px(12.0);
+        y = c.text(pad, y, inner, "Recent sleeps", Font::Head, pal.muted, Align::Left, false).bottom + c.px(4.0);
+        for row in &v.rows {
+            let r = c.text(pad + c.px(14.0), y, c.px(80.0), &row.day, Font::Small, pal.text, Align::Left, false);
+            if row.flagged {
+                dot(c, pad, mid(&r), pal.warn);
+            }
+            c.text(pad + c.px(94.0), y, c.px(96.0), &row.span, Font::Small, pal.muted, Align::Left, false);
+            c.text(pad, y, inner - c.px(76.0), &row.duration, Font::Small, pal.muted, Align::Right, false);
+            c.text(pad, y, inner, &row.battery, Font::Small, pal.muted, Align::Right, false);
+            y = r.bottom + c.px(5.0);
+        }
+        y += c.px(7.0);
+    }
+
+    // Footer
+    c.line(0, w, y);
+    y += c.px(11.0);
+    let health = match v.battery_health {
+        Some(hl) => format!("Battery health {hl:.0}%"),
+        None => String::new(),
+    };
+    let r = c.text(pad, y, inner, &health, Font::Small, pal.muted, Align::Left, false);
+    let l = c.text(pad, y, inner, Action::WhyAwake.label(), Font::Small, pal.accent, Align::Right, false);
+    c.link(l, Action::WhyAwake);
+    r.bottom.max(l.bottom) + c.px(12.0)
+}
+
+fn measure(scale: f32, light: bool, v: Option<&View>) -> (i32, i32) {
+    unsafe {
+        let screen = GetDC(std::ptr::null_mut());
+        let dc = CreateCompatibleDC(screen);
+        let width = (WIDTH * scale).round() as i32;
+        let h = {
+            let mut c = Canvas::new(dc, scale, width, light, false);
+            layout(&mut c, v)
+        };
+        DeleteDC(dc);
+        ReleaseDC(std::ptr::null_mut(), screen);
+        (width, h)
+    }
+}
+
+/// Paint into `hdc` through an off-screen bitmap (no flicker).
+fn paint_into(hdc: HDC, width: i32, height: i32, scale: f32, light: bool, v: Option<&View>) -> Vec<(RECT, Action)> {
+    unsafe {
+        let mem = CreateCompatibleDC(hdc);
+        let bmp = CreateCompatibleBitmap(hdc, width, height);
+        let old = SelectObject(mem, bmp);
+        let pal = palette(light);
+        let brush = CreateSolidBrush(pal.bg);
+        FillRect(mem, &RECT { left: 0, top: 0, right: width, bottom: height }, brush);
+        DeleteObject(brush);
+        let links = {
+            let mut c = Canvas::new(mem, scale, width, light, true);
+            layout(&mut c, v);
+            std::mem::take(&mut c.links)
+        };
+        BitBlt(hdc, 0, 0, width, height, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        links
+    }
+}
+
+/// Render the window to a .bmp file without showing anything (for checking
+/// the look, and for screenshots in the README).
+pub fn render_to_file(v: Option<&View>, light: bool, scale: f32, path: &std::path::Path) -> std::io::Result<()> {
+    let (width, height) = measure(scale, light, v);
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    unsafe {
+        let screen = GetDC(std::ptr::null_mut());
+        let dc = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, width, height);
+        let old = SelectObject(dc, bmp);
+        paint_into(dc, width, height, scale, light, v);
+        SelectObject(dc, old);
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        GetDIBits(dc, bmp, 0, height as u32, pixels.as_mut_ptr().cast(), &mut info, DIB_RGB_COLORS);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+        ReleaseDC(std::ptr::null_mut(), screen);
+    }
+    let mut f = Vec::with_capacity(54 + pixels.len());
+    let size = 54 + pixels.len() as u32;
+    f.extend_from_slice(b"BM");
+    f.extend_from_slice(&size.to_le_bytes());
+    f.extend_from_slice(&[0; 4]);
+    f.extend_from_slice(&54u32.to_le_bytes());
+    f.extend_from_slice(&40u32.to_le_bytes());
+    f.extend_from_slice(&width.to_le_bytes());
+    f.extend_from_slice(&(-height).to_le_bytes());
+    f.extend_from_slice(&1u16.to_le_bytes());
+    f.extend_from_slice(&32u16.to_le_bytes());
+    f.extend_from_slice(&[0; 24]);
+    f.extend_from_slice(&pixels);
+    std::fs::write(path, f)
+}
+
+// ---------------------------------------------------------------- popup window
+
+fn show_popup(activate: bool) {
+    let Some((popup, view)) = with(|t| (t.popup, t.view.clone())) else { return };
+    let light = winutil::light_theme();
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(mon, &mut mi);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        let scale = dx as f32 / 96.0;
+        let (w, h) = measure(scale, light, view.as_ref());
+        let gap = (12.0 * scale).round() as i32;
+        let (work, full) = (mi.rcWork, mi.rcMonitor);
+        // Sit in the corner next to the taskbar, wherever the taskbar is.
+        let x = if work.left > full.left { work.left + gap } else { work.right - w - gap };
+        let y = if work.top > full.top { work.top + gap } else { work.bottom - h - gap };
+        with(|t| {
+            t.light = light;
+            t.scale = scale;
+        });
+        let dark: u32 = if light { 0 } else { 1 };
+        DwmSetWindowAttribute(popup, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, (&dark as *const u32).cast(), 4);
+        SetWindowPos(popup, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        InvalidateRect(popup, std::ptr::null(), 0);
+        if activate {
+            ShowWindow(popup, SW_SHOW);
+            SetForegroundWindow(popup);
+        }
+    }
+    if activate {
+        // Opening the window counts as having seen the problems.
+        let (_, notified) = load_marks();
+        save_marks(time::unix_now(), notified);
+        update_icon(false);
+    }
+}
+
+fn hide_popup() {
+    let Some(popup) = with(|t| {
+        t.hidden_at = unsafe { GetTickCount64() };
+        t.focused = false;
+        t.popup
+    }) else {
+        return;
+    };
+    unsafe { ShowWindow(popup, SW_HIDE) };
+}
+
+fn toggle_popup() {
+    let Some((popup, hidden_at)) = with(|t| (t.popup, t.hidden_at)) else { return };
+    let visible = unsafe { IsWindowVisible(popup) != 0 };
+    if visible {
+        hide_popup();
+    } else if unsafe { GetTickCount64() } - hidden_at > 300 {
+        // The same click that closed it (by taking focus away) must not reopen it.
+        show_popup(true);
+    }
+}
+
+fn link_at(hwnd: HWND) -> Option<Action> {
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe {
+        GetCursorPos(&mut pt);
+        ScreenToClient(hwnd, &mut pt);
+    }
+    with(|t| {
+        t.links
+            .iter()
+            .find(|(r, _)| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom)
+            .map(|(_, a)| *a)
+    })
+    .flatten()
+}
+
+unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_ERASEBKGND => return 1,
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                if let Some((view, light, scale)) = with(|t| (t.view.clone(), t.light, t.scale)) {
+                    let links = paint_into(hdc, rc.right, rc.bottom, scale, light, view.as_ref());
+                    with(|t| t.links = links);
+                }
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+            WM_ACTIVATE => {
+                if wparam & 0xFFFF != 0 {
+                    with(|t| t.focused = true);
+                } else if with(|t| t.focused).unwrap_or(false) {
+                    hide_popup();
+                }
+            }
+            WM_KEYDOWN if wparam == 0x1B => {
+                hide_popup();
+                return 0;
+            }
+            WM_SETCURSOR => {
+                if link_at(hwnd).is_some() {
+                    SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_HAND));
+                    return 1;
+                }
+            }
+            WM_LBUTTONUP => {
+                if let Some(action) = link_at(hwnd) {
+                    hide_popup();
+                    run_action(action);
+                }
+                return 0;
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+fn create_popup() -> HWND {
+    unsafe {
+        let instance = GetModuleHandleW(std::ptr::null());
+        let class = wide(POPUP_CLASS);
+        let mut wc: WNDCLASSEXW = std::mem::zeroed();
+        wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+        wc.style = CS_DROPSHADOW;
+        wc.lpfnWndProc = Some(popup_proc);
+        wc.hInstance = instance;
+        wc.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+        wc.lpszClassName = class.as_ptr();
+        RegisterClassExW(&wc);
+        let title = wide("Wakewatch");
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            class.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null(),
+        );
+        let round: u32 = 2; // DWMWCP_ROUND: Windows 11 corners
+        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, (&round as *const u32).cast(), 4);
+        hwnd
+    }
+}
+
+// ---------------------------------------------------------------- tray menu
+
+fn show_menu(owner: HWND, x: i32, y: i32) {
+    const OPEN: usize = 1;
+    const HISTORY: usize = 2;
+    const FOLDER: usize = 3;
+    const QUIT: usize = 4;
+    let cmd = unsafe {
+        let m = CreatePopupMenu();
+        for (id, text) in [(OPEN, "Open Wakewatch"), (HISTORY, "Full sleep history"), (FOLDER, "Open data folder")] {
+            let t = wide(text);
+            AppendMenuW(m, MF_STRING, id, t.as_ptr());
+        }
+        AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
+        let t = wide("Quit Wakewatch");
+        AppendMenuW(m, MF_STRING, QUIT, t.as_ptr());
+        SetForegroundWindow(owner);
+        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, x, y, 0, owner, std::ptr::null());
+        PostMessageW(owner, WM_NULL, 0, 0);
+        DestroyMenu(m);
+        cmd as usize
+    };
+    match cmd {
+        OPEN => show_popup(true),
+        HISTORY => open_details(),
+        FOLDER => winutil::open(&paths::data_dir().display().to_string()),
+        QUIT => unsafe {
+            PostMessageW(owner, WM_CLOSE, 0, 0);
+        },
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------- wiring
+
+/// Create the tray icon and start reading the history. Call once, after the
+/// recorder's window exists.
+pub fn init(owner: HWND) {
+    let popup = create_popup();
+    let taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
+    TRAY.with(|t| {
+        *t.borrow_mut() = Some(Tray {
+            owner,
+            popup,
+            icon: std::ptr::null_mut(),
+            has_icon: false,
+            taskbar_created,
+            loading: false,
+            history: None,
+            view: None,
+            light: winutil::light_theme(),
+            scale: 1.0,
+            links: Vec::new(),
+            hidden_at: 0,
+            focused: false,
+            balloon_click: None,
+            pending_balloon: None,
+        })
+    });
+    update_icon(true);
+    unsafe { SetTimer(owner, TIMER_REFRESH, REFRESH_MS, None) };
+    refresh();
+}
+
+/// Remove the tray icon (on exit).
+pub fn shutdown() {
+    if let Some(owner) = with(|t| t.owner) {
+        let d = base_data(owner);
+        unsafe { Shell_NotifyIconW(NIM_DELETE, &d) };
+    }
+}
+
+/// After a wake, Windows writes its records a few seconds late: wait, then read.
+pub fn after_wake(owner: HWND) {
+    unsafe { SetTimer(owner, TIMER_AFTER_WAKE, 20_000, None) };
+}
+
+/// Messages for the tray, from the recorder's window procedure. `Some` when
+/// handled here.
+pub fn handle(owner: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    let taskbar_created = with(|t| t.taskbar_created).unwrap_or(0);
+    match msg {
+        WM_TRAY => {
+            let event = (lparam & 0xFFFF) as u32;
+            let x = (wparam & 0xFFFF) as i16 as i32;
+            let y = ((wparam >> 16) & 0xFFFF) as i16 as i32;
+            match event {
+                NIN_SELECT | NIN_KEYSELECT => toggle_popup(),
+                WM_CONTEXTMENU => show_menu(owner, x, y),
+                NIN_BALLOONUSERCLICK => match with(|t| t.balloon_click.take()).flatten() {
+                    Some(Click::OpenFile(p)) => winutil::open(&p.display().to_string()),
+                    Some(Click::OpenPopup) | None => show_popup(true),
+                },
+                _ => {}
+            }
+            Some(0)
+        }
+        WM_DATA => {
+            on_data();
+            Some(0)
+        }
+        WM_TIMER if wparam == TIMER_REFRESH => {
+            refresh();
+            Some(0)
+        }
+        WM_TIMER if wparam == TIMER_AFTER_WAKE => {
+            unsafe { KillTimer(owner, TIMER_AFTER_WAKE) };
+            refresh();
+            Some(0)
+        }
+        WM_TIMER if wparam == TIMER_RETRY_ICON => {
+            unsafe { KillTimer(owner, TIMER_RETRY_ICON) };
+            update_icon(true);
+            Some(0)
+        }
+        WM_SETTINGCHANGE => {
+            // Light/dark theme switched: redraw the moon in the right colour.
+            update_icon(false);
+            None
+        }
+        m if m != 0 && m == taskbar_created => {
+            // Explorer restarted and forgot our icon.
+            update_icon(true);
+            Some(0)
+        }
+        _ => None,
+    }
+}
